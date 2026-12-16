@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PetriDish Client (bact.io)
 // @namespace    petridish-client
-// @version      2.8.0
+// @version      2.8.1
 // @description  Клиент для клана: лёгкая графика, чистый экран, без ЛК, компаньоны (рес-влив) на клавишах 1–4, кнопка «Все ко мне» для лидера.
 // @match        https://bact.io/*
 // @match        https://io.petridish.pw/*
@@ -24,7 +24,7 @@
   'use strict';
 
   // ---------------- настройки ----------------
-  const VERSION = '2.8.0';
+  const VERSION = '2.8.1';
   const CLIENT = true;
   const KEY = CLIENT ? 'pdclient.settings.v1' : 'pdmb.settings.v4';
   const MAX_WINDOWS = 5; // как в EXE: основное + 4
@@ -144,6 +144,7 @@
     keysAlways: true, // E/Q работают и вне режима карты (выкл — только в режиме карты, игре клавиши не мешают)
     rememberPasswords: true, // выкл — пароли живут только до закрытия вкладки и не пишутся в localStorage
     autoRetryMs: 60000, // отклонённый помощник пробует снова через минуту (0 — никогда)
+    capFeedOthers: false, // ты весь в лимите — кормить других игроков (обычно выкл.: всё только тебе/приниматору)
     joinGapMs: [3000, 7000], // заходят за тобой по одному: пауза между входами 3–7 с
     mapMode: false,
     panelOpen: true,
@@ -545,9 +546,9 @@ html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-sr
     // Все твои части (или приниматора) в лимите — масса сгорит. Колющие (сколько задано «Колют») остаются
     // у тебя, остальные кормят ближайшего игрока нашего клиента (клан), а нет — похожего по массе игрока
     // рядом, у кого есть куда влить. Как только у тебя появилась незаполненная часть — сразу обратно к тебе.
-    // «Масса не растёт»: компаньоны отдают, а у игрока сумма масс почти не прибавляется — значит он в лимите
-    // (куски сгорают или их съедают полные части). Тогда 20 с кормим другого, потом пробуем снова
-    // (не помогло ещё раз — 40 с, потом 60 с). Работает на любом лимите: 12 500, 22 500, 32 500 и т.д.
+    // «Масса не растёт»: компаньоны отдают, а у приниматора сумма масс за 2,5 с почти не прибавилась — значит
+    // свободных частей нет (куски сгорают в полных). Тогда сразу: колоть вирусом или лезть между частей и
+    // вливать в середину; через 6 с проверяем снова. Работает на любом лимите: 12 500, 22 500, 32 500 и т.д.
     const satMem = new Map(); // ник → { give: сколько отдали всего, s: [{t, own, give}], until, n }
     const satOf = (nick) => { let x = satMem.get(nick); if (!x) satMem.set(nick, x = { give: 0, s: [], until: 0, n: 0 }); return x; };
     const isSat = (nick, now) => { const x = nick && satMem.get(nick); return !!x && x.until > now; };
@@ -574,18 +575,18 @@ html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-sr
         let own = 0; for (const c of cells) own += c.mass;
         const last = x.s[x.s.length - 1];
         if (!last || now - last.t >= 250) x.s.push({ t: now, own, give: x.give });
-        while (x.s.length > 2 && now - x.s[1].t >= 5000) x.s.shift();
+        while (x.s.length > 2 && now - x.s[1].t >= 2500) x.s.shift();
         const a = x.s[0];
-        if (now - a.t < 5000 || x.until > now) continue;
+        if (now - a.t < 2500 || x.until > now) continue;
         const given = x.give - a.give;
-        if (given < 2500) continue;
+        if (given < 1200) continue;
         const gained = own - a.own + a.own * 0.0022 * (now - a.t) / 1000; // + естественное таяние массы
-        if (gained < given * 0.3) { x.n = Math.min(3, x.n + 1); x.until = now + 20000 * x.n; x.s.length = 0; learnCap(cells); }
+        if (gained < given * 0.3) { x.n = Math.min(3, x.n + 1); x.until = now + 6000; x.s.length = 0; learnCap(cells); }
         else if (gained > given * 0.6) x.n = 0;
       }
     }
     function updateCapAlt(h, me, now) {
-      if (modeOf(h) !== 'feed' || cfg.cmd.noWaste === false) { h.capAlt = null; return; }
+      if (modeOf(h) !== 'feed' || cfg.cmd.noWaste === false || !cfg.capFeedOthers) { h.capAlt = null; return; }
       const own = world.byNick.get(ownerNickOf(h)) || [];
       const full = own.length > 0 && (own.every(isCapped) || isSat(ownerNickOf(h), now));
       if (!full) { if (h.capAlt) { h.capAlt = null; h.feedPartId = null; h.plan = null; } return; }
@@ -665,6 +666,45 @@ html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-sr
       if (canSplit && myMass > 400 && now - st.lastSplit > 450) { net.sendSplit(); st.lastSplit = now; }
       else if (now - st.lastW >= cfg.ejectIntervalMs) { net.sendEject(); st.lastW = now; }
       h.mode = `ты в лимите — кормит ${h.capAlt}`;
+      return true;
+    }
+    /** Все части приниматора полные (или масса не растёт): лезем между его частей к середине кучи
+     *  (по самому свободному проходу, не касаясь частей) и W в середину — масса ложится внутри, а не у чужих. */
+    function middlePour(h, me, big, parts, now, rawMove) {
+      if (!parts.length || !big) return false;
+      const net = h.session.net;
+      let gx = 0, gy = 0, M = 0;
+      for (const c of parts) { gx += c.x * c.mass; gy += c.y * c.mass; M += c.mass; }
+      const goal = { x: gx / M, y: gy / M };
+      const clear = (p) => { let w = Infinity; for (const o of parts) w = Math.min(w, dist(o, p) - (o.r - big.r * 0.2)); return w; }; // > 0 — не съедят
+      const here = clear(big);
+      const dG = dist(big, goal) || 1;
+      let best = null, bs = -Infinity;
+      for (let k = 0; k < 36; k++) {
+        const a = (k / 36) * 2 * Math.PI, ux = Math.cos(a), uy = Math.sin(a);
+        const L = Math.min(dG, 1400);
+        let free = 0;
+        for (let t = 50; t <= L; t += 50) { if (clear({ x: big.x + ux * t, y: big.y + uy * t }) < 60) break; free = t; }
+        const prog = ((goal.x - big.x) * ux + (goal.y - big.y) * uy) / dG;
+        const sc = free * prog;
+        if (sc > bs) { bs = sc; best = { ux, uy, free }; }
+      }
+      if (here < 40) { // прижали — отойти от ближайшей части
+        let n = null, nd = Infinity; for (const o of parts) { const d = dist(o, big) - o.r; if (d < nd) { nd = d; n = o; } }
+        const d = dist(n, big) || 1;
+        rawMove({ x: big.x + (big.x - n.x) / d * 800, y: big.y + (big.y - n.y) / d * 800 });
+        h.mode = 'в лимите — отходит от твоей части';
+        return true;
+      }
+      if (best && bs > 90 && dG > 220) { // есть проход глубже — лезем
+        rawMove({ x: big.x + best.ux * (best.free + 150), y: big.y + best.uy * (best.free + 150) });
+        h.mode = me.length > 1 ? `лезет между твоих частей в середину (${me.length} ч.)` : 'лезет между твоих частей в середину';
+        return true;
+      }
+      rawMove(goal); // глубже некуда — W в середину кучи
+      const st = h.mid || (h.mid = { lastW: 0 });
+      if (now - st.lastW >= cfg.ejectIntervalMs) { net.sendEject(); st.lastW = now; }
+      h.mode = 'в лимите — вливает в середину (W)';
       return true;
     }
     /** «Отдавать всем»: ближайший к компаньону игрок (по нику), у кого всех частей в сумме ≥ feedAllMin.
@@ -1818,7 +1858,7 @@ html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-sr
           const ang = h.index * 1.57;
           const rad = ownR + cl.r + 700; // подальше: твои полные части двигаются и иначе съедают ждущего (масса сгорает)
           const spot = { x: oc.x + Math.cos(ang) * rad, y: oc.y + Math.sin(ang) * rad };
-          if (hunter || !viruses().size) { move(spot); h.mode = hunter ? `ждёт у тебя — колет П${hunter.index}` : isSat(ownerNick, now) ? 'масса у тебя не растёт (лимит) — ждёт рядом' : 'все части в лимите, вирусов нет — ждёт у тебя'; }
+          if (hunter || !viruses().size || !explodeOn()) { if (!middlePour(h, me, big, targets, now, rawMove)) move(spot); } // колоть некому/нечем — сразу в середину
           else { // никто не колет, но свободного плана не нашлось — подтягиваемся к вирусу у самой большой части
             let nv = null, nd = Infinity;
             for (const v of viruses().values()) { const d = dist(v, big2); if (d < nd) { nd = d; nv = v; } }
