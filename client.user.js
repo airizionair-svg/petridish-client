@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PetriDish Client (bact.io)
 // @namespace    petridish-client
-// @version      2.6.0
+// @version      2.8.0
 // @description  Клиент для клана: лёгкая графика, чистый экран, без ЛК, компаньоны (рес-влив) на клавишах 1–4, кнопка «Все ко мне» для лидера.
 // @match        https://bact.io/*
 // @match        https://io.petridish.pw/*
@@ -24,7 +24,7 @@
   'use strict';
 
   // ---------------- настройки ----------------
-  const VERSION = '2.6.0';
+  const VERSION = '2.8.0';
   const CLIENT = true;
   const KEY = CLIENT ? 'pdclient.settings.v1' : 'pdmb.settings.v4';
   const MAX_WINDOWS = 5; // как в EXE: основное + 4
@@ -144,6 +144,7 @@
     keysAlways: true, // E/Q работают и вне режима карты (выкл — только в режиме карты, игре клавиши не мешают)
     rememberPasswords: true, // выкл — пароли живут только до закрытия вкладки и не пишутся в localStorage
     autoRetryMs: 60000, // отклонённый помощник пробует снова через минуту (0 — никогда)
+    joinGapMs: [3000, 7000], // заходят за тобой по одному: пауза между входами 3–7 с
     mapMode: false,
     panelOpen: true,
     panelPos: null,
@@ -279,7 +280,11 @@ html.pdc-clean .main-ui-container > div[class*="left-1/2"][class*="top-0"],
 html.pdc-clean .main-ui-container > div[class*="left-1/2"][class*="bottom-0"],
 html.pdc-clean:not(.pdc-gamemenu) section[class*="origin-top-left"] { display: none !important; }
 html.pdc-lite *, html.pdc-lite *::before, html.pdc-lite *::after { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }
-html.pdc-nolk .pdc-hide { display: none !important; }`;
+html.pdc-nolk .pdc-hide { display: none !important; }
+html.pdc-zen section[class*="origin-"],
+html.pdc-zen .main-ui-container > div[class*="left-1/2"][class*="top-0"],
+html.pdc-zen .main-ui-container > div[class*="left-1/2"][class*="bottom-0"] { display: none !important; }
+html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-srv, html.pdc-zen #pdc-hl { display: none !important; }`;
   const applyHtmlFlags = () => {
     const de = document.documentElement;
     if (!de) return;
@@ -522,7 +527,7 @@ html.pdc-nolk .pdc-hide { display: none !important; }`;
     function assignRecv(h, me, now) {
       const list = recvList();
       if (list.length < 2) { const n = list[0] || ''; if (h.recvNick !== n) { h.recvNick = n; h.feedPartId = null; h.plan = null; } return; }
-      if (h.recvNick && list.includes(h.recvNick) && now - (h.recvAt || 0) < 6000) return;
+      if (h.recvNick && list.includes(h.recvNick) && now - (h.recvAt || 0) < 6000 && !isSat(h.recvNick, now)) return;
       const from = centerOf(me);
       const load = new Map();
       helpers.forEach((x) => { if (x !== h && x.status === 'alive' && x.recvNick) load.set(x.recvNick, (load.get(x.recvNick) || 0) + 1); });
@@ -531,7 +536,7 @@ html.pdc-nolk .pdc-hide { display: none !important; }`;
         const cells = world.byNick.get(n);
         let d = 20000; // не видно — далеко
         if (cells && cells.length) { d = Infinity; for (const c of cells) d = Math.min(d, Math.max(0, dist(c, from) - c.r)); }
-        const sc = d + (load.get(n) || 0) * 3500 - (n === h.recvNick ? 900 : 0) - ((h.index - 1) % list.length === k ? 1 : 0);
+        const sc = d + (isSat(n, now) ? 30000 : 0) + (load.get(n) || 0) * 3500 - (n === h.recvNick ? 900 : 0) - ((h.index - 1) % list.length === k ? 1 : 0);
         if (sc < bs) { bs = sc; best = n; }
       });
       if (best !== h.recvNick) { h.recvNick = best; h.feedPartId = null; h.plan = null; }
@@ -540,10 +545,49 @@ html.pdc-nolk .pdc-hide { display: none !important; }`;
     // Все твои части (или приниматора) в лимите — масса сгорит. Колющие (сколько задано «Колют») остаются
     // у тебя, остальные кормят ближайшего игрока нашего клиента (клан), а нет — похожего по массе игрока
     // рядом, у кого есть куда влить. Как только у тебя появилась незаполненная часть — сразу обратно к тебе.
+    // «Масса не растёт»: компаньоны отдают, а у игрока сумма масс почти не прибавляется — значит он в лимите
+    // (куски сгорают или их съедают полные части). Тогда 20 с кормим другого, потом пробуем снова
+    // (не помогло ещё раз — 40 с, потом 60 с). Работает на любом лимите: 12 500, 22 500, 32 500 и т.д.
+    const satMem = new Map(); // ник → { give: сколько отдали всего, s: [{t, own, give}], until, n }
+    const satOf = (nick) => { let x = satMem.get(nick); if (!x) satMem.set(nick, x = { give: 0, s: [], until: 0, n: 0 }); return x; };
+    const isSat = (nick, now) => { const x = nick && satMem.get(nick); return !!x && x.until > now; };
+    function satNote(h, me, myMass, now) {
+      const prev = h.satM; h.satM = me.length ? myMass : null;
+      if (prev == null || !me.length || modeOf(h) !== 'feed' || cfg.parked) return;
+      const nick = targetNickOf(h);
+      const cells = nick && world.byNick.get(nick);
+      if (!cells || !cells.length) return;
+      const drop = prev - myMass;
+      if (!(drop > 0 && drop < prev * 0.7)) return; // смерть/респаун не считаем
+      const c0 = centerOf(me); let d = Infinity;
+      for (const c of cells) d = Math.min(d, dist(c, c0) - c.r);
+      if (d < 1500) satOf(nick).give += drop; // отдал рядом с ним — это масса для него
+    }
+    let satEvalAt = 0;
+    function satEval(now) {
+      if (now - satEvalAt < 200) return;
+      satEvalAt = now;
+      forgetCapIfBigger();
+      for (const [nick, x] of satMem) {
+        const cells = world.byNick.get(nick);
+        if (!cells || !cells.length) { x.s.length = 0; continue; }
+        let own = 0; for (const c of cells) own += c.mass;
+        const last = x.s[x.s.length - 1];
+        if (!last || now - last.t >= 250) x.s.push({ t: now, own, give: x.give });
+        while (x.s.length > 2 && now - x.s[1].t >= 5000) x.s.shift();
+        const a = x.s[0];
+        if (now - a.t < 5000 || x.until > now) continue;
+        const given = x.give - a.give;
+        if (given < 2500) continue;
+        const gained = own - a.own + a.own * 0.0022 * (now - a.t) / 1000; // + естественное таяние массы
+        if (gained < given * 0.3) { x.n = Math.min(3, x.n + 1); x.until = now + 20000 * x.n; x.s.length = 0; learnCap(cells); }
+        else if (gained > given * 0.6) x.n = 0;
+      }
+    }
     function updateCapAlt(h, me, now) {
       if (modeOf(h) !== 'feed' || cfg.cmd.noWaste === false) { h.capAlt = null; return; }
       const own = world.byNick.get(ownerNickOf(h)) || [];
-      const full = own.length > 0 && own.every(isCapped);
+      const full = own.length > 0 && (own.every(isCapped) || isSat(ownerNickOf(h), now));
       if (!full) { if (h.capAlt) { h.capAlt = null; h.feedPartId = null; h.plan = null; } return; }
       if (explodeOn() && viruses().size) {
         const lvl = Math.max(1, Math.min(4, Number(cfg.huntLevel) || 1));
@@ -557,7 +601,7 @@ html.pdc-nolk .pdc-hide { display: none !important; }`;
       const ours = new Set(cfg.slots.map((sl) => norm(sl.nick || '')).filter(Boolean)); ours.add(ownerNickOf(h));
       let best = null, bs = Infinity;
       for (const [nick, cells] of world.byNick) {
-        if (!nick || ours.has(nick)) continue;
+        if (!nick || ours.has(nick) || isSat(nick, now)) continue;
         if (cells.some((c) => { try { return typeof window.__pdcIsClanHelper === 'function' && window.__pdcIsClanHelper(c.pid); } catch { return false; } })) continue; // компаньонов клана не кормим
         const open = cells.filter((c) => !isCapped(c) && c.mass >= bigPiece * 0.7); // есть часть, которая съест наш кусок
         if (!open.length) continue;
@@ -579,7 +623,7 @@ html.pdc-nolk .pdc-hide { display: none !important; }`;
       const cl = clusterOf(me);
       let bigPiece = 0; for (const c of me) bigPiece = Math.max(bigPiece, c.mass);
       const open = cells.filter((c) => !isCapped(c) && c.mass >= bigPiece * 0.7);
-      if (!open.length) { h.capAlt = null; return false; }
+      if (!open.length || isSat(h.capAlt, now)) { h.capAlt = null; return false; }
       const part = nearest(open, cl);
       const obst = [...(world.byNick.get(ownerNickOf(h)) || []), ...cells.filter((c) => isCapped(c))];
       // первая полная часть на пути — обходим по касательной с той стороны, где мы
@@ -598,11 +642,19 @@ html.pdc-nolk .pdc-hide { display: none !important; }`;
       const st = h.ca || (h.ca = { lastSplit: 0, lastW: 0 });
       const b = blocker(cl, part, cl.r + 160);
       if (b) {
-        const side = Math.sign((part.x - cl.x) * (b.y - cl.y) - (part.y - cl.y) * (b.x - cl.x)) || 1;
-        const bd = dist(b, cl) || 1, nx = (b.x - cl.x) / bd, ny = (b.y - cl.y) / bd;
-        const off = b.r + cl.r + 350;
-        rawMove({ x: b.x + ny * side * off, y: b.y - nx * side * off });
-        h.mode = `ты в лимите — несёт ${h.capAlt}, обходит твою часть`;
+        // полные части стоят кучей — обходим всю кучу целиком (иначе, обогнув одну, влетим в соседнюю)
+        const grp = [b];
+        for (let k = 0; k < grp.length; k++) for (const o of obst) if (!grp.includes(o) && dist(o, grp[k]) < o.r + grp[k].r + cl.r * 2 + 300) grp.push(o);
+        let gx = 0, gy = 0; for (const o of grp) { gx += o.x; gy += o.y; } gx /= grp.length; gy /= grp.length;
+        let R = 0; for (const o of grp) R = Math.max(R, Math.hypot(o.x - gx, o.y - gy) + o.r);
+        const R2 = R + cl.r + 380;
+        const th = Math.atan2(cl.y - gy, cl.x - gx), tt = Math.atan2(part.y - gy, part.x - gx);
+        let dA = tt - th; while (dA > Math.PI) dA -= 2 * Math.PI; while (dA < -Math.PI) dA += 2 * Math.PI;
+        const dc = Math.hypot(cl.x - gx, cl.y - gy);
+        const a2 = th + Math.sign(dA || 1) * Math.min(Math.abs(dA), 0.65);
+        const rr = dc < R2 ? R2 + 250 : R2; // слишком близко к куче — сначала отойти наружу
+        rawMove({ x: gx + Math.cos(a2) * rr, y: gy + Math.sin(a2) * rr });
+        h.mode = `ты в лимите — несёт ${h.capAlt}, обходит твои части`;
         return true;
       }
       if (edge > 280) { rawMove({ x: part.x, y: part.y }); h.mode = `ты в лимите — несёт массу ${h.capAlt}`; return true; }
@@ -625,6 +677,7 @@ html.pdc-nolk .pdc-hide { display: none !important; }`;
       for (const [nick, cells] of world.byNick) {
         if (!nick || ours.has(nick)) continue;
         if (list && !list.has(nick)) continue; // режим «список»: только ты и прописанные ники
+        if (isSat(nick, now) && list && list.size > 1) continue; // масса у него не растёт — пока другому
         let m = 0, d = Infinity;
         for (const c of cells) { m += c.mass; d = Math.min(d, dist(c, from) - c.r); }
         if (!list && m < cfg.feedAllMin) continue;
@@ -944,7 +997,7 @@ html.pdc-nolk .pdc-hide { display: none !important; }`;
       for (const i of wanted) {
         if (helpers.has(HELPER_BASE_ID + i)) continue;
         // Следующее окно — когда предыдущие подключились/отклонены и прошла пауза.
-        const busy = [...helpers.values()].some((h) => h.session && !h.opened);
+        const busy = [...helpers.values()].some((h) => h.session && !h.opened && !(h.joinAt && performance.now() < h.joinAt)); // ждущий своей очереди не мешает
         if (busy || performance.now() - lastStartAt < START_GAP_MS) break;
         startHelper(i);
         break;
@@ -1387,12 +1440,27 @@ html.pdc-nolk .pdc-hide { display: none !important; }`;
       h.mode = `EXP: сверху кормушки, авто-W (${fmt(fm)}) · себе ${fmt(myMass)}`;
     }
 
+    // заходят за тобой не залпом, а по одному с паузой 3–7 с (как живые люди)
+    const joinQ = { srv: '', next: 0 };
+    function joinWait(h, mainServer, now) {
+      if (joinQ.srv !== mainServer) { joinQ.srv = mainServer; joinQ.next = now; }
+      if (h.joinFor !== mainServer) {
+        h.joinFor = mainServer;
+        const [a, b] = Array.isArray(cfg.joinGapMs) ? cfg.joinGapMs : [3000, 7000];
+        joinQ.next = Math.max(joinQ.next, now) + rnd(a, b);
+        h.joinAt = joinQ.next;
+      }
+      if (now >= h.joinAt) return false;
+      h.status = 'connecting'; h.mode = `зайдёт через ${Math.ceil((h.joinAt - now) / 1000)} с`;
+      return true;
+    }
     function tickHelper(h) {
       const s = h.session;
       if (!s || !h.ready) return;
       const net = s.net, app = s.app, now = performance.now();
       const mainServer = PD.primary.net.wsServer;
       if (mainServer && h.server !== mainServer && !h.loggingIn) {
+        if (h.server !== '' || !h.attempts) { if (joinWait(h, mainServer, now)) return; } // повтор после обрыва — без очереди
         // h.server пустой = первый вход или повтор (счётчик растёт); другой сервер = заново с 1
         h.attempts = (h.server ? 0 : h.attempts) + 1;
         h.opened = false; h.closes = 0; h.startedAt = now;
@@ -1491,6 +1559,8 @@ html.pdc-nolk .pdc-hide { display: none !important; }`;
         rawMove(p);
       };
       const splitTo = (p) => { move(p); if (now - h.lastSplit >= cfg.splitIntervalMs) { h.lastSplit = now; net.sendSplit(); } };
+      satNote(h, me, myMass, now);
+      satEval(now);
       assignRecv(h, me, now);
       updateCapAlt(h, me, now);
       if (!recvList().length && (cfg.feedAll || (cfg.feedList && cfg.feedList.length))) pickAllTarget(h, me, now); else h.allTarget = null;
@@ -1748,7 +1818,7 @@ html.pdc-nolk .pdc-hide { display: none !important; }`;
           const ang = h.index * 1.57;
           const rad = ownR + cl.r + 700; // подальше: твои полные части двигаются и иначе съедают ждущего (масса сгорает)
           const spot = { x: oc.x + Math.cos(ang) * rad, y: oc.y + Math.sin(ang) * rad };
-          if (hunter || !viruses().size) { move(spot); h.mode = hunter ? `ждёт у тебя — колет П${hunter.index}` : 'все части в лимите, вирусов нет — ждёт у тебя'; }
+          if (hunter || !viruses().size) { move(spot); h.mode = hunter ? `ждёт у тебя — колет П${hunter.index}` : isSat(ownerNick, now) ? 'масса у тебя не растёт (лимит) — ждёт рядом' : 'все части в лимите, вирусов нет — ждёт у тебя'; }
           else { // никто не колет, но свободного плана не нашлось — подтягиваемся к вирусу у самой большой части
             let nv = null, nd = Infinity;
             for (const v of viruses().values()) { const d = dist(v, big2); if (d < nd) { nd = d; nv = v; } }
@@ -2149,9 +2219,29 @@ html.pdc-nolk .pdc-hide { display: none !important; }`;
       if (v > 0) capMem.set(srv, v); else v = capMem.get(srv) || 0;
       return v > 0 ? v : cfg.sfOn ? 200000 : 32500;
     };
-    const isCapped = (c) => c.mass >= capMass() - Math.max(400, capMass() * 0.015); // 32 500 → от ~32 000 уже «полная»
+    // настоящий потолок, если сервер сообщил не тот: узнаём сами, когда масса у игрока перестала расти,
+    // а его части стоят на одной высоте (например 22 500). Увидели часть крупнее — значит не потолок, забываем.
+    const learnedCap = new Map(); // сервер → масса
+    const effCap = () => { const l = learnedCap.get(PD.primary.net.wsServer || ''); const c = capMass(); return l && l < c ? l : c; };
+    function learnCap(cells) {
+      let mx = 0, tot = 0, top = 0;
+      for (const c of cells) { mx = Math.max(mx, c.mass); tot += c.mass; }
+      if (mx < 8000) return;
+      for (const c of cells) if (c.mass >= mx * 0.97) top += c.mass;
+      if (top < tot * 0.6) return; // нет «полки» — потолок не угадать
+      let v = mx;
+      for (const k of [12500, 22500, 32500, 45000, 65000]) if (mx >= k * 0.95 && mx <= k * 1.01) v = k;
+      if (v < capMass()) learnedCap.set(PD.primary.net.wsServer || '', v);
+    }
+    function forgetCapIfBigger() { // кто-то крупнее «потолка» — значит это был не потолок
+      const k = PD.primary.net.wsServer || '', l = learnedCap.get(k);
+      if (!l) return;
+      for (const cells of world.byNick.values()) for (const c of cells) if (c.mass > l * 1.04) { learnedCap.delete(k); return; }
+    }
+    const isCapped = (c) => { const cap = effCap(); return c.mass >= cap - Math.max(400, cap * 0.015); }; // 32 500 → от ~32 000 уже «полная»
     function feedTargetFor(h, targets, from) {
       if (cfg.cmd.noWaste === false) return nearest(targets, from); // «не кормить в лимит» — всегда, и без командира
+      if (h && isSat(targetNickOf(h), performance.now())) return null; // масса у него не растёт — как будто всё в лимите
       const open = targets.filter((c) => !isCapped(c));
       return open.length ? nearest(open, from) : null; // null — все части в потолке
     }
@@ -3538,7 +3628,7 @@ html.pdc-nolk .pdc-hide { display: none !important; }`;
 #pdc .chips{display:flex;flex-wrap:wrap;gap:4px}
 #pdc .chip{width:auto;padding:3px 8px;background:#161a20;color:#c9d1db;font-size:11.5px;border-radius:12px}
 #pdc .chip.on{background:#5a3d0a;color:#ffd27a}
-html.pdc-locked #pdc > :not(#pdc-lock), html.pdc-locked #pdc-hud, html.pdc-locked #pdc-hl { display: none !important; }
+html.pdc-locked #pdc > :not(#pdc-lock), html.pdc-locked #pdc-hud, html.pdc-locked #pdc-srv, html.pdc-locked #pdc-hl { display: none !important; }
 #pdc #pdc-lock{position:fixed;inset:0;z-index:10050;background:#050607;display:none;align-items:center;justify-content:center;font:13px system-ui,sans-serif;color:#e6ebf2}
 #pdc #pdc-lock .lk{width:min(380px,92vw);text-align:center;background:#0f1115;border:1px solid #2a2e36;border-radius:14px;padding:22px}
 #pdc #pdc-lock .t{font-size:20px;font-weight:800;color:#3ddc84;margin-bottom:10px}
@@ -3589,6 +3679,7 @@ html.pdc-locked #pdc > :not(#pdc-lock), html.pdc-locked #pdc-hud, html.pdc-locke
  <button class="sm" data-all style="width:100%;margin-top:6px;padding:6px 8px;text-align:left" title="Кому отдают массу: только тебе (ник из панели) или всем подряд — ближайшему игроку от N массы"></button>
     <button class="sm" data-pop style="width:100%;margin-top:6px;padding:6px 8px;text-align:left" title="Колоть твои части вирусом: вкл/выкл и диапазоны массы"></button>
     <button class="sm" data-mapbtn style="width:100%;margin-top:6px;padding:7px 0" title="Карта: всё, что видят ты и компаньоны. Тянуть мышью, колесо — зум">🗺 Обзор карты <span class="muted">(Tab)</span></button>
+    <div class="muted" style="font-size:11px;text-align:center;margin-top:4px">F9 — чистый экран (спрятать всё)</div>
     <button class="sm" data-ctl style="width:100%;margin-top:6px;padding:7px 0" title="Только в режиме «Наблюдать»: карта + управление своими компаньонами и (по одному) компаньонами клана">🎮 Управление со спектов <span class="muted">(CapsLock)</span></button>
     <div class="row2"><button class="sm" data-nicks>✎ Ники</button><button class="sm" data-gear>⚙ Экран</button><button class="sm" data-menu title="Открыть меню игры (сервер, ник, выход)">☰ Меню</button></div>
   </div>
@@ -3670,6 +3761,7 @@ html.pdc-locked #pdc > :not(#pdc-lock), html.pdc-locked #pdc-hud, html.pdc-locke
       $c('[data-cmps]').addEventListener('click', (e) => { const k = e.target.closest('[data-k]'); if (k) togglePause(Number(k.dataset.k)); });
       window.addEventListener('keydown', (e) => {
         if (e.repeat || e.altKey || e.ctrlKey || e.metaKey || typing()) return;
+        if (window.__pdcWin && !e.shiftKey) return; // в программе цифры переключают окна, пауза — Shift+цифра
         const m = /^Digit([1-4])$/.exec(e.code);
         if (!m) return;
         e.preventDefault(); e.stopPropagation();
@@ -3711,11 +3803,11 @@ html.pdc-locked #pdc > :not(#pdc-lock), html.pdc-locked #pdc-hud, html.pdc-locke
         $c('[data-close]').style.display = cfg.enabled ? 'block' : 'none';
         wrap.querySelectorAll('[data-spd] [data-s]').forEach((b) => b.classList.toggle('on', b.dataset.s === (cfg.speed || 'slow')));
         $c('[data-cmps]').innerHTML = rows.map(([nick, on, pz, st, bad, md], k) => `
-          <div class="cmp"><div class="key ${on ? '' : 'off'} ${pz ? 'pz' : ''}" data-k="${k + 1}" style="background:${COLORS[k]}" title="Клавиша ${k + 1}: пауза/вернуть">${k + 1}</div>
+          <div class="cmp"><div class="key ${on ? '' : 'off'} ${pz ? 'pz' : ''}" data-k="${k + 1}" style="background:${COLORS[k]}" title="Клавиша ${window.__pdcWin ? 'Shift+' : ''}${k + 1}: пауза/вернуть">${k + 1}</div>
           <div class="nm">${nick ? esc2(nick) : '<span class="muted">твой ник</span>'}${pz ? ' <span class="muted">· пауза</span>' : ''}${md ? ` <span style="color:#ffb02e" title="Режим этого компаньона выдал админ">${MODE_ICON[md] || ''}</span>` : ''}</div>
           <div class="st ${bad ? 'bad' : ''}" title="${esc2(st)}">${esc2(st)}</div></div>`).join('');
         wrap.querySelectorAll('#pdc-modes [data-mode]').forEach((b) => b.classList.toggle('on', b.dataset.mode === cfg.cmode));
-        $c('[data-mkeys]').innerHTML = cfg.slots.map((sl, k) => `<div class="key ${sl.on ? '' : 'off'} ${sl.paused ? 'pz' : ''}" data-k="${k + 1}" style="background:${COLORS[k]}" title="П${k + 1}: пауза/вернуть">${k + 1}</div>`).join('');
+        $c('[data-mkeys]').innerHTML = cfg.slots.map((sl, k) => `<div class="key ${sl.on ? '' : 'off'} ${sl.paused ? 'pz' : ''}" data-k="${k + 1}" style="background:${COLORS[k]}" title="П${k + 1}: пауза/вернуть (${window.__pdcWin ? 'Shift+' : ''}${k + 1})">${k + 1}</div>`).join('');
         const alive = [...helpers.values()].filter((h) => h.status === 'alive').length;
         $c('[data-teamled]').className = 'led ' + (!cfg.enabled ? '' : alive ? 'ok' : 'warn');
         placeTeam();
@@ -3730,6 +3822,7 @@ html.pdc-locked #pdc > :not(#pdc-lock), html.pdc-locked #pdc-hud, html.pdc-locke
           <label class="tg"><input type="checkbox" data-g="cl_skins"> Показывать скины игроков</label>
           <label class="tg"><input type="checkbox" data-g="cl_clean"> Чистый экран (только лидерборд и чат)</label>
           <label class="tg"><input type="checkbox" data-g="cl_hud"> Счётчик рекорда вверху (кого кормим, масса, части в лимите, таймер)</label>
+          <label class="tg"><input type="checkbox" data-g="cl_srvbar"> Строка сервера вверху (онлайн, аптайм, масса карты, еда, вирусы, твоя масса)</label>
           <label class="tg"><input type="checkbox" data-g="cl_clanAllow"> Главный может переносить меня на свой сервер</label>
           <label class="tg"><input type="checkbox" data-g="cl_allowCtl"> Клан может управлять моими компаньонами (по одному, до смерти компаньона)</label>
           <div class="lbl">Только для админа — ключ админа (вставить один раз):</div>
@@ -3747,7 +3840,7 @@ html.pdc-locked #pdc > :not(#pdc-lock), html.pdc-locked #pdc-hud, html.pdc-locke
           <div class="muted" style="margin-top:6px">Вход в личный кабинет в клиенте отключён всегда — все играют по нику (с паролем ника или без).</div>
           <div class="row2" style="margin-top:12px"><button class="sm" data-x>Закрыть</button><button class="big" data-rl style="padding:6px 0">Применить (перезагрузка)</button></div></div>`;
         wrap.appendChild(m);
-        m.querySelectorAll('[data-g]').forEach((el) => { el.checked = !!cfg[el.dataset.g]; el.onchange = () => { cfg[el.dataset.g] = el.checked; saveCfg(); applyHtmlFlags(); if (el.dataset.g === 'cl_skins') setGameSetting('skins', el.checked); if (el.dataset.g === 'cl_cursorView') applyCursorView(); }; });
+        m.querySelectorAll('[data-g]').forEach((el) => { el.checked = /^cl_(hud|srvbar)$/.test(el.dataset.g) ? cfg[el.dataset.g] !== false : !!cfg[el.dataset.g]; el.onchange = () => { cfg[el.dataset.g] = el.checked; saveCfg(); applyHtmlFlags(); if (el.dataset.g === 'cl_skins') setGameSetting('skins', el.checked); if (el.dataset.g === 'cl_cursorView') applyCursorView(); }; });
         const lk = m.querySelector('[data-lkey]'), lks = m.querySelector('[data-lkeyst]');
         lks.textContent = isAdmin() ? `🛡 Ты админ №${clan.adm.n}` : '';
         m.querySelector('[data-lkeyok]').onclick = async () => {
@@ -4357,7 +4450,7 @@ html.pdc-locked #pdc > :not(#pdc-lock), html.pdc-locked #pdc-hud, html.pdc-locke
           const walk = (o, mode, d) => {
             if (!o || typeof o !== 'object' || d > 6) return;
             if (typeof o.id === 'string' && (o['data-ip'] || o.value || o.autorun)) {
-              if (/^[a-z0-9._-]{2,40}$/i.test(o.id) && o.serverstatus !== 'off') out.set(o.id, { id: o.id, name: String(o['data-name'] || o.id).slice(0, 40), mode: String(o.mode || mode || '').slice(0, 20), online: Number(o.online ?? o['data-nowplay']) || 0 });
+              if (/^[a-z0-9._-]{2,40}$/i.test(o.id) && o.serverstatus !== 'off') out.set(o.id, { id: o.id, name: String(o['data-name'] || o.id).slice(0, 40), mode: String(o.mode || mode || '').slice(0, 20), online: Number(o.online ?? o['data-nowplay']) || 0, max: Number(o['data-maxplay'] ?? o.connectlimit) || 0 });
               return;
             }
             for (const [k, v] of Object.entries(o)) walk(v, Array.isArray(o) ? mode : k, d + 1);
@@ -4593,6 +4686,43 @@ html.pdc-locked #pdc > :not(#pdc-lock), html.pdc-locked #pdc-hud, html.pdc-locke
         const t = Math.floor((Date.now() - recStart.at) / 1000);
         hud.innerHTML = `🎯 ${parts.join(' · ')}${nicks.length > 4 ? ` +${nicks.length - 4}` : ''} · клан тут ${here} · ⏱ ${Math.floor(t / 60)}:${String(t % 60).padStart(2, '0')}`;
         hud.style.display = 'block';
+      }, 500);
+
+      // ---------- строка сервера (как в обычном клиенте): онлайн, аптайм, масса карты, еда, вирусы, твоя масса ----------
+      // Данные шлёт сам сервер раз в секунду — берём их у игры (debugMetrics.updateServerData).
+      const srvBar = document.createElement('div');
+      srvBar.id = 'pdc-srv';
+      Object.assign(srvBar.style, { position: 'fixed', left: '50%', top: '6px', transform: 'translateX(-50%)', zIndex: 9996, background: 'rgba(10,12,16,.8)', border: '1px solid #23262d', borderRadius: '8px', padding: '3px 10px', font: '600 12px system-ui,sans-serif', color: '#9fb4d8', whiteSpace: 'nowrap', pointerEvents: 'none', display: 'none' });
+      document.body.appendChild(srvBar);
+      let srvStat = null;
+      const hookSrv = () => {
+        try {
+          const n = PD.primary.net, dm = n && n.debugMetrics;
+          if (!dm || dm.__pdcHook || typeof dm.updateServerData !== 'function') return;
+          const orig = dm.updateServerData;
+          dm.updateServerData = function (d) { try { srvStat = { ...d, at: Date.now(), srv: n.wsServer }; } catch {} return orig.apply(this, arguments); };
+          dm.__pdcHook = 1;
+        } catch {}
+      };
+      const nfmt = (v) => Math.round(Number(v) || 0).toLocaleString('ru-RU');
+      const upFmt = (u) => { const m = /^(\d+):(\d+)$/.exec(String(u || '')); return m ? (Number(m[1]) ? `${Number(m[1])} ч ${Number(m[2])} мин` : `${Number(m[2])} мин`) : String(u || '—'); };
+      let srvInfo = { id: '', name: '', max: 0 };
+      setInterval(async () => {
+        hookSrv();
+        const srv = curServer();
+        const fresh = srvStat && Date.now() - srvStat.at < 6000 && srvStat.srv === PD.primary.net.wsServer;
+        if (cfg.cl_srvbar === false || !srv || !fresh || mv.open) { srvBar.style.display = 'none'; return; }
+        const id = decodeURIComponent(String(srv));
+        if (srvInfo.id !== id) { srvInfo = { id, name: id, max: 0 }; try { const it = (await loadServers()).find((x) => x.id === id); if (it) srvInfo = { id, name: it.name, max: it.max }; } catch {} }
+        const app0 = PD.primary.app, ss = PD.primary.net.serverSettings || {};
+        let my = 0, n = 0;
+        try { for (const cid of app0.ownedCells) { const c = app0.cellsByID && app0.cellsByID.get && app0.cellsByID.get(cid); if (!c) continue; let m = 0; try { m = app0._getCellMass(c); } catch {} my += m > 0 ? m : Math.round(c.r * c.r / 100); n++; } } catch {}
+        const lim = Number(ss.playerMaxMass) || 0, maxC = Number(ss.playerMaxCells) || 0;
+        const st = srvStat;
+        srvBar.innerHTML = `<b style="color:#cfe0ff">${esc2(srvInfo.name)}</b> · ${st.onlineStats}${srvInfo.max ? '/' + srvInfo.max : ''} онлайн · аптайм ${esc2(upFmt(st.serverUpTime))} · масса карты ${nfmt(st.totalMass)} · еда ${nfmt(st.totalFoodMass)} · вирусы ${nfmt(st.totalVirus)}`
+          + (n ? ` · <b style="color:#3ddc84">твоя масса ${nfmt(my)}</b> (${n}${maxC ? '/' + maxC : ''} ч.)` : '') + (lim ? ` · лимит ${nfmt(lim)}` : '');
+        srvBar.style.top = hud.style.display === 'block' ? (hud.offsetHeight + 10) + 'px' : '6px';
+        srvBar.style.display = 'block';
       }, 500);
 
       // ================= ОБЗОР (Tab): всё, что видят ты и компаньоны, на одной карте =================
@@ -4966,10 +5096,25 @@ html.pdc-locked #pdc > :not(#pdc-lock), html.pdc-locked #pdc-hud, html.pdc-locke
       }, { passive: false });
       mapCv.addEventListener('dblclick', () => { mv.follow = true; });
       mapCv.addEventListener('contextmenu', (e) => e.preventDefault());
+      const winKey = (e) => { // программа: цифры 1–5 — мгновенно на окно 1–5 (нет такого — откроется)
+        if (!window.__pdcWin || e.shiftKey || e.altKey || e.ctrlKey || e.metaKey) return false;
+        const w = /^(?:Digit|Numpad)([1-5])$/.exec(e.code);
+        if (!w) return false;
+        if (e.type === 'keydown' && !e.repeat && Number(w[1]) !== window.__pdcWinNo) window.__pdcWin(Number(w[1]));
+        return true;
+      };
       window.__pdcKey = (e) => {
-        if (typing() || locked()) return false;
+        if (typing()) return false;
+        if (locked()) return winKey(e); // на экране пароля переключаться между окнами тоже можно
+        if (ctl.on && mv.open && /^Digit[1-4]$/.test(e.code)) return ctlKey(e); // в управлении цифры выбирают компаньонов
+        if (e.code === 'F9') { // чистый экран: прячет компаньонов, чат, лидерборд и всё меню — остаётся только игра
+          if (e.type === 'keydown' && !e.repeat) { const on = !document.documentElement.classList.contains('pdc-zen'); document.documentElement.classList.toggle('pdc-zen', on); if (on) { try { if (mv.open) openMap(false); } catch {} } toast(on ? 'Чистый экран · F9 — вернуть всё' : 'Интерфейс снова виден'); }
+          return true;
+        }
         if (e.code === 'CapsLock') { if (e.type === 'keydown' && !e.repeat) setCtl(!ctl.on); return true; }
         if (ctlKey(e)) return true;
+        if (winKey(e)) return true;
+        if (document.documentElement.classList.contains('pdc-zen') && e.code === 'Tab') return false; // в чистом экране карта не открывается
         if (e.code === 'Tab' || (mv.open && e.code === 'Escape')) { if (e.type === 'keydown' && !e.repeat) openMap(e.code === 'Tab' ? !mv.open : false); return true; }
         return false;
       };
@@ -5231,6 +5376,20 @@ html.pdc-locked #pdc > :not(#pdc-lock), html.pdc-locked #pdc-hud, html.pdc-locke
       if (UPD_URLS.length) {
         const chk = async () => { const v = await remoteVersion(); if (v && verNewer(v, VERSION)) showUpdate(v); };
         setTimeout(chk, 20000); setInterval(chk, 30 * 60 * 1000);
+      }
+      // номер окна программы: метка в углу и крупная цифра на миг при переключении
+      if (window.__pdcWinNo) {
+        const badge = document.createElement('div');
+        badge.id = 'pdc-winno';
+        Object.assign(badge.style, { position: 'fixed', left: '8px', bottom: '6px', zIndex: 10003, font: '700 12px system-ui,sans-serif', color: '#8b95a3', background: 'rgba(10,12,16,.7)', border: '1px solid #2a2e36', borderRadius: '6px', padding: '2px 7px', pointerEvents: 'none' });
+        badge.textContent = `окно ${window.__pdcWinNo} · 1–5 переключить`;
+        wrap.appendChild(badge);
+        const flash = document.createElement('div');
+        Object.assign(flash.style, { position: 'fixed', left: '50%', top: '42%', transform: 'translate(-50%,-50%)', zIndex: 10060, font: '800 120px system-ui,sans-serif', color: 'rgba(61,220,132,.85)', textShadow: '0 0 30px #000', pointerEvents: 'none', display: 'none' });
+        flash.textContent = String(window.__pdcWinNo);
+        document.body.appendChild(flash);
+        let ft = 0;
+        addEventListener('focus', () => { flash.style.display = 'block'; clearTimeout(ft); ft = setTimeout(() => { flash.style.display = 'none'; }, 450); });
       }
       window.__pdcUpdateReady = (v) => {
         if (document.getElementById('pdc-upd')) return;
