@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PetriDish Client (bact.io)
 // @namespace    petridish-client
-// @version      2.9.1
+// @version      2.9.2
 // @description  Клиент для клана: лёгкая графика, чистый экран, без ЛК, компаньоны (рес-влив) на клавишах 1–4, кнопка «Все ко мне» для лидера.
 // @match        https://bact.io/*
 // @match        https://io.petridish.pw/*
@@ -24,7 +24,7 @@
   'use strict';
 
   // ---------------- настройки ----------------
-  const VERSION = '2.9.1';
+  const VERSION = '2.9.2';
   const CLIENT = true;
   const KEY = CLIENT ? 'pdclient.settings.v1' : 'pdmb.settings.v4';
   const MAX_WINDOWS = 5; // как в EXE: основное + 4
@@ -1557,6 +1557,7 @@ html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-sr
     // заходят за тобой не залпом, а по одному с паузой 3–7 с (как живые люди)
     const joinQ = { srv: '', next: 0 };
     function joinWait(h, mainServer, now) {
+      if (window.__pdcBait) { h.joinFor = mainServer; h.joinAt = now; return false; } // 🎣 байт: все заходят сразу
       if (joinQ.srv !== mainServer) { joinQ.srv = mainServer; joinQ.next = now; }
       if (h.joinFor !== mainServer) {
         h.joinFor = mainServer;
@@ -4494,10 +4495,18 @@ html.pdc-locked #pdc > :not(#pdc-lock), html.pdc-locked #pdc-hud, html.pdc-locke
         // --- команды админа (подписанные): перенести всех, перекличка ---
         if (m.t !== 'S') return;
         const p = await verifyP(m);
-        if (!p || !['move', 'ping', 'hctl'].includes(p.t)) return;
+        if (!p || !['move', 'ping', 'hctl', 'bait'].includes(p.t)) return;
         if (Math.abs(Date.now() - Number(p.ts)) > 90000 || Number(p.ts) <= clan.lastTs) return; // старое / повтор
         clan.lastTs = Number(p.ts);
         if (p.t === 'ping') { setTimeout(() => sayHere('ping'), 300 + Math.random() * 2500); return; }
+        if (p.t === 'bait') { // 🎣 байт от админа — исполняют все, у кого включён «перенос клана»
+          if (isAdmin() && p.by === myNick()) return;
+          const bs = String(p.srv || '');
+          if (bs && !/^[a-z0-9._-]{2,40}$/i.test(bs)) return;
+          if (bs && cfg.cl_clanAllow === false) { toast(`${p.by || 'Админ'} зовёт байтить на ${bs} (перенос выключен у тебя)`); return; }
+          doBait(bs, String(p.by || 'Админ').slice(0, 20));
+          return;
+        }
         if (p.t === 'hctl') { // админ включает / останавливает / отключает компаньонов игрока (или всех, кроме админов)
           if (p.to !== clan.cid && !(p.to === '*' && !isAdmin())) return;
           if (p.act === 'ban' && p.to === clan.cid) { gate.forceBan = true; gate.banDone = false; syncLock(); return; }
@@ -4604,6 +4613,30 @@ html.pdc-locked #pdc > :not(#pdc-lock), html.pdc-locked #pdc-hud, html.pdc-locke
         toast(ok ? `Перенос всех на ${srv}` : 'Не отправилось — нет связи с кланом');
         if (ok && srv !== curServer()) goServer(srv);
       }
+      // ---- 🎣 БАЙТ: все игроки клана и все их компаньоны мгновенно — в наблюдение на один сервер ----
+      async function baitAll(srv) {
+        if (!isAdmin()) { toast('Это может только админ'); return; }
+        if (srv && !/^[a-z0-9._-]{2,40}$/i.test(srv)) { toast('Неверное имя сервера'); return; }
+        const ok = await publish({ t: 'S', ...(await signP({ t: 'bait', srv, ts: Date.now(), by: myNick() })) });
+        toast(ok ? (srv ? `🎣 Байт: весь клан → ${srv} (наблюдение)` : '🎣 Байт выключен') : 'Не отправилось — нет связи с кланом');
+        doBait(srv, myNick());
+      }
+      function doBait(srv, by) {
+        if (!srv) { window.__pdcBait = false; toast(`🎣 ${by}: байт окончен — все в наблюдении, дальше сами`); return; }
+        window.__pdcBait = true;
+        clearTimeout(doBait.t); doBait.t = setTimeout(() => { window.__pdcBait = false; }, 10 * 60 * 1000); // сам выключится через 10 мин
+        // компаньоны: если настроены — включаем в наблюдении (или сажаем в наблюдение работающих)
+        try {
+          if (cfg.slots.some((sl) => sl.on)) {
+            if (!cfg.enabled) { cfg.parked = true; cfg.enabled = true; saveCfg(); try { syncHelperCount(); } catch {} try { renderCards(); } catch {} }
+            else if (!cfg.parked) parkHelpers();
+          }
+        } catch {}
+        // сам — сразу наблюдателем на этот сервер (компаньоны следом, без очереди)
+        try { PD.primary.stores.connect.setState({ server: srv }); PD.primary.ui.handleLoginRequest('spectate', { server: srv }); try { uiStore().setMenuState(false); } catch {} } catch {}
+        toast(`🎣 ${by}: байт на ${srv} — ты и компаньоны в наблюдении`);
+        setTimeout(() => sayHere('moved'), 3000);
+      }
       // список серверов игры (+ где сейчас клан) для «Все на сервер…»
       let srvCache = { at: 0, list: [] };
       async function loadServers() {
@@ -4625,12 +4658,15 @@ html.pdc-locked #pdc > :not(#pdc-lock), html.pdc-locked #pdc-hud, html.pdc-locke
         return srvCache.list;
       }
       let moveWin = null;
-      async function openMoveWin() {
+      async function openMoveWin(kind) {
         if (!isAdmin()) { toast('Только для админа'); return; }
         if (moveWin) moveWin.remove();
+        const bait = kind === 'bait';
         const m = moveWin = document.createElement('div');
         m.className = 'modal';
-        m.innerHTML = `<div class="win" style="width:min(460px,95vw);max-height:90vh;overflow:auto"><h3>🌐 Перенести весь клан</h3>
+        m.innerHTML = `<div class="win" style="width:min(460px,95vw);max-height:90vh;overflow:auto">${bait ? `<h3>🎣 Байт — весь клан в наблюдение</h3>
+          <div class="muted" style="font-size:12px">Нажми на сервер — все игроки клана с клиентом и ВСЕ их компаньоны СРАЗУ (без пауз) заходят туда наблюдателями. Онлайн сервера прыгает — их чекер срабатывает, а играть там никто не будет. Потом — на другой сервер, и так по кругу.</div>
+          <div class="row2" style="margin-top:6px"><button class="big" data-bstop style="padding:6px 0">⏹ Стоп байт (все остаются в наблюдении, дальше сами)</button></div>` : '<h3>🌐 Перенести весь клан</h3>'}
           <div class="muted" style="font-size:12px">Нажми на сервер — весь клан (и ты) перейдёт туда через 3 секунды, сразу в игру. Компаньоны следом.</div>
           <div class="lbl">Где сейчас клан:</div><div class="chips" data-sclan></div>
           <div class="lbl">Все серверы:</div><div class="chips" data-sall><span class="muted">загружаю…</span></div>
@@ -4641,7 +4677,8 @@ html.pdc-locked #pdc > :not(#pdc-lock), html.pdc-locked #pdc-hud, html.pdc-locke
         const close = () => { m.remove(); moveWin = null; };
         q('[data-x]').onclick = close;
         m.addEventListener('click', (e) => { if (e.target === m) close(); });
-        const go = (srv) => { if (!srv) return; close(); callAll(srv); };
+        const go = (srv) => { if (!srv) return; close(); if (bait) baitAll(srv); else callAll(srv); };
+        if (q('[data-bstop]')) q('[data-bstop]').onclick = () => { close(); baitAll(''); };
         const cnt = new Map();
         cnt.set(curServer(), 1);
         for (const w of clan.who.values()) if (w.srv) cnt.set(w.srv, (cnt.get(w.srv) || 0) + 1);
@@ -4798,12 +4835,13 @@ html.pdc-locked #pdc > :not(#pdc-lock), html.pdc-locked #pdc-hud, html.pdc-locke
         $c('[data-admrow]').innerHTML = isAdmin() ? `<div class="row2" style="margin-top:5px"><button class="big gold" data-call2 style="padding:6px 0;font-size:12.5px" ${srv && clan.ok ? '' : 'disabled'} title="Весь клан — на твой сервер">⚡ Все ко мне</button><button class="sm" data-movew style="padding:6px 0" title="Выбрать сервер — весь клан и ты переходите туда">🌐 На сервер…</button></div>` : '';
         if ($c('[data-call2]')) $c('[data-call2]').onclick = (e) => { e.currentTarget.blur(); callAll(); };
         if ($c('[data-movew]')) $c('[data-movew]').onclick = (e) => { e.currentTarget.blur(); openMoveWin(); };
-        $c('[data-lead]').innerHTML = isAdmin() ? `<div class="row2"><button class="big gold" data-call style="padding:6px 0;font-size:12.5px" ${srv && clan.ok ? '' : 'disabled'}>⚡ Все ко мне</button><button class="sm" data-movew2 style="flex:none;padding:6px 10px" title="Все на выбранный сервер">🌐</button><button class="sm" data-admin style="flex:none;padding:6px 10px">🛡 Админ</button></div>` : '';
+        $c('[data-lead]').innerHTML = isAdmin() ? `<div class="row2"><button class="big gold" data-call style="padding:6px 0;font-size:12.5px" ${srv && clan.ok ? '' : 'disabled'}>⚡ Все ко мне</button><button class="sm" data-movew2 style="flex:none;padding:6px 10px" title="Все на выбранный сервер">🌐</button><button class="sm" data-baitw style="flex:none;padding:6px 10px" title="🎣 Байт: весь клан и все компаньоны — сразу в наблюдение на выбранный сервер">🎣</button><button class="sm" data-admin style="flex:none;padding:6px 10px">🛡 Админ</button></div>` : '';
         const q = (sel) => pnl.querySelector(sel);
         if (q('[data-unrc]')) q('[data-unrc]').onclick = (e) => { e.stopPropagation(); setClanFeed([]); };
         if (q('[data-feedwin]')) q('[data-feedwin]').onclick = (e) => { e.stopPropagation(); e.currentTarget.blur(); openFeedWin(); };
         if (q('[data-call]')) q('[data-call]').onclick = (e) => { e.currentTarget.blur(); callAll(); };
         if (q('[data-movew2]')) q('[data-movew2]').onclick = (e) => { e.currentTarget.blur(); openMoveWin(); };
+        if (q('[data-baitw]')) q('[data-baitw]').onclick = (e) => { e.currentTarget.blur(); openMoveWin('bait'); };
         if (q('[data-admin]')) q('[data-admin]').onclick = (e) => { e.currentTarget.blur(); openAdmin(); };
         pnl.querySelectorAll('[data-pn]').forEach((el) => el.onclick = () => toggleRecv(el.dataset.pn));
       }
@@ -5575,7 +5613,7 @@ html.pdc-locked #pdc > :not(#pdc-lock), html.pdc-locked #pdc-hud, html.pdc-locke
         toast(`П${i} (${helperIdentity(h).nickName || 'компаньон'}): ${text.slice(0, 40)}`);
         return true;
       };
-      window.PDC = { clan, adminHelpers, callAll, openMoveWin, loadServers, goServer, setClanFeed, toggleRecv, setMode, togglePause, ctl, loadKeys, isLeader, isAdmin, locked, submitPass, tryAdminKey, setPassword, banPlayer, unbanPlayer, openAdmin, openFeedWin, did: () => DID };
+      window.PDC = { clan, adminHelpers, callAll, baitAll, openMoveWin, loadServers, goServer, setClanFeed, toggleRecv, setMode, togglePause, ctl, loadKeys, isLeader, isAdmin, locked, submitPass, tryAdminKey, setPassword, banPlayer, unbanPlayer, openAdmin, openFeedWin, did: () => DID };
       console.log('[client] PetriDish Client ' + VERSION + ' готов');
     })();
 
