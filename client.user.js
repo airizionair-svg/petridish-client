@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PetriDish Client (bact.io)
 // @namespace    petridish-client
-// @version      2.8.1
+// @version      2.9.0
 // @description  Клиент для клана: лёгкая графика, чистый экран, без ЛК, компаньоны (рес-влив) на клавишах 1–4, кнопка «Все ко мне» для лидера.
 // @match        https://bact.io/*
 // @match        https://io.petridish.pw/*
@@ -24,7 +24,7 @@
   'use strict';
 
   // ---------------- настройки ----------------
-  const VERSION = '2.8.1';
+  const VERSION = '2.9.0';
   const CLIENT = true;
   const KEY = CLIENT ? 'pdclient.settings.v1' : 'pdmb.settings.v4';
   const MAX_WINDOWS = 5; // как в EXE: основное + 4
@@ -51,7 +51,8 @@
     farmTo: 6000, // «Фарм»: собирают еду до этой массы…
     farmGive: 'all', // …и отдают: 'all' — ближайшему игроку на карте, 'recv' — приниматорам (нет приниматоров — тебе)
     farmKeep: 700, // себе оставляют (отдают пробелами, W не используют)
-    farmSplitN: 5, // фарм: серия пробелов раз в 25–30 с (слияние ~30 с), 0 — выкл
+    farmSplitN: 5,
+    farmSplitEvery: 10000, // фарм: серия пробелов раз в ~10–14 с (чем больше частей, тем шире собирают еду) // фарм: серия пробелов раз в 25–30 с (слияние ~30 с), 0 — выкл
     expTarget: 5400, // режим EXP: растим кормушку («пиццу») до этой массы, потом стоим сверху и W в неё
     expKeep: 60, // EXP: себе оставляем, когда пробелим в кормушку
     expWMs: 70, // EXP: авто-W раз в столько мс
@@ -89,7 +90,7 @@
     // --- Селфид (отдельный режим, обычную игру не трогает) ---
     cmode: 'feed', // feed — рес и влив; stand — стоят; spread — стоят вокруг тебя равномерно; selffeed
     sfOn: false, // помощники: авто-W + пробелы в тебя без остановки
-    sfKeep: 10000, // столько масса помощник оставляет себе (не убивается)
+    sfKeep: 2000, // столько массы компаньон оставляет себе на селфиде (с неё снова растёт за секунды)
     sfBuild: 50000, // слили/заспавнился — сначала W до этой массы, потом пробелы
     sfGap: 400, // держится на таком расстоянии от края твоей части
     sfEjectMs: 60, // W помощников раз в столько мс
@@ -152,7 +153,7 @@
     slots: Array.from({ length: SLOTS }, emptySlot),
   };
   const SECRET = ['pass', 'nickPass'];
-  const CFG_REV = 10; // 1.3: активнее отдают — у кого стоят старые значения по умолчанию, заменяем новыми
+  const CFG_REV = 11; // 1.3: активнее отдают — у кого стоят старые значения по умолчанию, заменяем новыми
   const loadCfg = () => {
     try {
       const c = { ...DEFAULTS, ...JSON.parse(localStorage.getItem(KEY) || '{}') };
@@ -193,6 +194,9 @@
           c.moveStyles = { ...DEFAULTS.moveStyles };
           c.cmd = { ...c.cmd, relay: false };
           c.human = true;
+        }
+        if (!(c.cfgRev >= 11)) { // 2.9: селфид отдаёт почти всё (растёт заново за секунды), спавн быстрее
+          if (c.sfKeep === 10000) c.sfKeep = DEFAULTS.sfKeep;
         }
         c.cfgRev = CFG_REV;
       }
@@ -417,8 +421,11 @@ html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-sr
     const feederMem = new Map();
     // режим компаньона: свой (выдал админ / задан для этого слота) или общий для всех
     const MODES = ['feed', 'stand', 'spread', 'scout', 'selffeed', 'farm', 'exp'];
-    const modeOf = (h) => { const m = h && slotOf(h).mode; return MODES.includes(m) ? m : cfg.sfOn && cfg.cmode !== 'farm' && cfg.cmode !== 'exp' ? 'selffeed' : cfg.cmode || 'feed'; };
-    const anyExp = () => cfg.cmode === 'exp' || cfg.slots.some((sl) => sl.mode === 'exp');
+    const pour = { until: 0, by: '' }; // «🌊 Общий влив» (EXP): компаньоны идут вливать в приниматора
+    const pourOn = () => pour.until > performance.now();
+    const modeOf0 = (h) => { const m = h && slotOf(h).mode; return MODES.includes(m) ? m : cfg.sfOn && cfg.cmode !== 'farm' && cfg.cmode !== 'exp' ? 'selffeed' : cfg.cmode || 'feed'; };
+    const modeOf = (h) => { const m = modeOf0(h); return m === 'exp' && pourOn() ? 'feed' : m; };
+    const anyExp = () => cfg.cmode === 'exp' || cfg.slots.some((sl) => sl.mode === 'exp') || /hardcoreexp|hardexp/i.test(String(PD.primary.net.wsServer || ''));
     const farmZones = {}; // фарм: общая на всех компаньонов память по участкам (где шла масса, кто где) // EXP: id кормушки → где она и сколько весит (последнее, что видели)
     function buildWorld() {
       const exclude = ourPids();
@@ -800,10 +807,10 @@ html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-sr
     // Темп: медленно — как было; средне — чуть быстрее серии; быстро — по 10 пробелов подряд и сразу в часть;
     // ультра — спавн по очереди почти без пауз, по 10 быстрых пробелов, сразу в часть и плюс колют.
     const SPEEDS = {
-      slow: { gapMul: 1, burst: 0, sw: [120, 280], turn: 1, resp: null, delay: 250, stagger: 0 },
-      mid: { gapMul: 0.65, burst: 0, burstAdd: 1, sw: [80, 170], turn: 0.65, resp: [1500, 4000], delay: 120, stagger: 0 },
-      fast: { gapFix: [0.35, 0.55], burst: 10, sw: [40, 100], turn: 0.35, resp: [1000, 2500], delay: 0, stagger: 0 },
-      ultra: { gapFix: [0.25, 0.38], burst: 10, sw: [0, 50], turn: 0.18, resp: [500, 1100], delay: 0, stagger: 220, pop: true },
+      slow: { gapMul: 1, burst: 0, sw: [120, 280], turn: 1, resp: [1000, 2000], delay: 250, stagger: 0 },
+      mid: { gapMul: 0.65, burst: 0, burstAdd: 1, sw: [80, 170], turn: 0.65, resp: [600, 1300], delay: 120, stagger: 0 },
+      fast: { gapFix: [0.35, 0.55], burst: 10, sw: [40, 100], turn: 0.35, resp: [350, 800], delay: 0, stagger: 0 },
+      ultra: { gapFix: [0.25, 0.38], burst: 10, sw: [0, 50], turn: 0.18, resp: [200, 500], delay: 0, stagger: 0, pop: true },
     };
     const speedP = () => SPEEDS[cfg.speed] || SPEEDS.slow;
     const explodeOn = () => !!cfg.explode || !!speedP().pop;
@@ -1046,69 +1053,82 @@ html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-sr
 
     // ---------- мозг ----------
     // ---------- СЕЛФИД ----------
-    // 1) ФАРМ: помощник крутится по кругу рядом с тобой (на расстоянии), жмёт W себе под нос
-    //    и сам подъедает свою массу (на селфиде W не теряется, а растёт) — пока не наберёт «копить до» (50к).
-    // 2) ВЛИВ: подходит к краю твоей части и массово пробелит + W в тебя. После каждого пробела
-    //    курсор уводит назад, чтобы сам не заплыл в тебя. Осталось «оставлять себе» (≈10к) — снова фарм.
+    // Как игрок на селфид-сервере: заспавнился — отошёл от людей — РАСПРОБЕЛИЛСЯ до лимита частей (64/16)
+    // и W в середину своей кучи: каждая часть стреляет, соседние подбирают, масса растёт снежным комом
+    // (120 → 60к за ~10 с). Клавиши жмёт один компаньон за раз (как вкладки): остальные ждут в стороне.
+    // Набрал «копить до» — несёт к приниматору и вливает (W/пробелы, по очереди), оставляет «себе» — снова растёт.
+    // Съели случайно — респаун и всё заново.
     function selfFeedTick(h, me, big, myMass, now, move, targets) {
       const net = h.session.net;
-      const sf = h.sf || (h.sf = { phase: 'farm', lastW: 0, lastSplit: 0, retreatUntil: 0, orbit: Math.random() < 0.5 ? 1 : -1 });
-      const keep = Math.max(500, Number(cfg.sfKeep) || 10000), build = Math.max(keep * 2, Number(cfg.sfBuild) || 50000);
-      if (sf.phase === 'farm' && myMass >= build) { sf.phase = 'give'; sf.partId = null; }
-      if (sf.phase === 'give' && myMass <= keep * 1.25) sf.phase = 'farm';
-      const cl = clusterOf(me);
+      const sf = h.sf || (h.sf = { phase: 'grow', lastW: 0, lastSplit: 0, retreatUntil: 0, partId: null, spot: null, t0: now });
+      const ss = net.serverSettings || {};
+      const PMAX = Number(ss.playerMaxCells) || (cfg.pieceMax === 64 ? 64 : 16);
+      const minSplit = Math.max(20, Number(ss.playerMinMassSplit) || 35);
+      const keep = Math.max(200, Number(cfg.sfKeep) || 10000), build = Math.max(keep * 2, Number(cfg.sfBuild) || 50000);
       const fmt = (m) => (m >= 1000 ? Math.round(m / 1000) + 'к' : Math.round(m));
+      const cl = clusterOf(me);
+      let cr = 0; for (const c of me) cr = Math.max(cr, dist(c, cl) + c.r);
       const open = targets.filter((c) => !isCapped(c));
       const oc = targets.length ? centerOf(targets) : null;
       let ownR = 0; if (oc) for (const c of targets) ownR = Math.max(ownR, dist(c, oc) + c.r);
-      const W = () => { if (now - sf.lastW >= cfg.sfEjectMs * rnd(0.9, 1.15)) { net.sendEject(); sf.lastW = now; return true; } return false; };
+      if (sf.phase === 'grow' && myMass >= build) { sf.phase = 'give'; sf.partId = null; releaseHands(h, now); }
+      if (sf.phase === 'give' && myMass <= keep * 1.15) { sf.phase = 'grow'; sf.spot = null; releaseHands(h, now); }
+      // опасность: чужой крупный рядом (кроме тех, кого кормим)
+      const ownerSet = new Set([targetNickOf(h)]);
+      let threat = null, td = Infinity;
+      for (const [nick, cells] of world.byNick) {
+        if (!nick || ownerSet.has(nick) || nick === norm(slotOf(h).nick || '')) continue;
+        for (const c of cells) if (c.mass > big.mass * 1.25) { const d = dist(c, cl) - c.r - cr; if (d < td) { td = d; threat = c; } }
+      }
 
-      if (sf.phase === 'farm' || !open.length) {
-        // круг вокруг тебя (или вокруг своего места, если тебя нет): идём по касательной, W — себе под нос
-        const c0 = oc || (sf.home || (sf.home = { x: cl.x, y: cl.y }));
-        const R = (oc ? ownR : 0) + cl.r + Math.max(600, cfg.sfGap * 3);
-        const dx = cl.x - c0.x, dy = cl.y - c0.y, d = Math.hypot(dx, dy) || 1;
-        const ux = dx / d, uy = dy / d;
-        const tx = -uy * sf.orbit, ty = ux * sf.orbit; // касательная
-        const radial = (R - d) / Math.max(R, 1); // >0 — слишком близко, отходим
-        let vx = tx + ux * radial * 2.2, vy = ty + uy * radial * 2.2;
-        const vl = Math.hypot(vx, vy) || 1; vx /= vl; vy /= vl;
-        const ahead = big.r + Math.max(60, big.r * 0.25); // точка прямо перед собой: W летит туда, и мы её подбираем
-        move({ x: big.x + vx * ahead, y: big.y + vy * ahead });
-        W();
-        // пробелы без остановки: части разлетаются вперёд по ходу и подбирают свои W
-        // до половины лимита частей — чтобы на отдачу в тебя пробелы оставались
-        if (now - sf.lastSplit >= cfg.sfSplitMs * rnd(0.9, 1.2) && me.length < (cfg.pieceMax === 64 ? 32 : 8) && myMass > 150) { net.sendSplit(); sf.lastSplit = now; }
-        h.mode = !open.length && targets.length && sf.phase === 'give'
-          ? `селфид: твои части в лимите — фармит (${fmt(myMass)})`
-          : `селфид: фармит себя ${fmt(myMass)}/${fmt(build)}`;
+      if (sf.phase === 'grow') {
+        // место роста: подальше от приниматора (чтобы не съел) и от крупных чужих
+        const away = (p, from, R) => { const d = dist(p, from) || 1; return { x: from.x + (p.x - from.x) / d * R, y: from.y + (p.y - from.y) / d * R }; };
+        const needR = (oc ? ownR : 0) + cr + 900;
+        if (oc && dist(cl, oc) < needR) { move(away(cl, oc, needR + 400)); h.mode = `селфид: отходит от тебя, чтобы расти (${fmt(myMass)})`; return; }
+        if (threat && td < 700) { move(away(cl, threat, dist(cl, threat) + 1200)); h.mode = `селфид: уходит от крупного (${fmt(myMass)})`; return; }
+        wantHands(h, now);
+        if (!hasHands(h)) {
+          const who = handsHolderIndex();
+          move({ x: cl.x + (Math.random() - 0.5) * 20, y: cl.y + (Math.random() - 0.5) * 20 }); // стоит на месте, ждёт свою «вкладку»
+          h.mode = `селфид: ждёт очереди${who ? ' (растёт П' + who + ')' : ''} · ${fmt(myMass)}`;
+          return;
+        }
+        // курсор в середину своей кучи: части стягиваются, W летит в соседей и съедается своими
+        move({ x: cl.x + (Math.random() - 0.5) * cr * 0.15, y: cl.y + (Math.random() - 0.5) * cr * 0.15 });
+        if (now - sf.lastW >= cfg.sfEjectMs * rnd(0.85, 1.15)) { net.sendEject(); sf.lastW = now; }
+        const canSplit = me.length < PMAX && me.some((c) => c.mass >= minSplit * 2);
+        if (canSplit && now - sf.lastSplit >= cfg.sfSplitMs * rnd(0.85, 1.2)) { net.sendSplit(); sf.lastSplit = now; }
+        h.mode = `селфид: растёт ${fmt(myMass)}/${fmt(build)} · ${me.length}/${PMAX} ч.`;
         return;
       }
 
-      // ВЛИВ: ближайшая твоя часть не в лимите (держимся её)
+      // ---- ВЛИВ в приниматора ----
+      if (!open.length) { // все его части полные — копим дальше рядом
+        move({ x: cl.x, y: cl.y });
+        h.mode = targets.length ? `селфид: твои части в лимите — держит ${fmt(myMass)}` : `селфид: тебя не видно — держит ${fmt(myMass)}`;
+        return;
+      }
       let part = sf.partId && open.find((c) => c.id === sf.partId);
       if (!part) { part = nearest(open, cl); sf.partId = part.id; }
       const d = dist(cl, part) || 1, ux = (cl.x - part.x) / d, uy = (cl.y - part.y) / d;
-      const edge = d - part.r - cl.r;
-      const gap = Math.max(250, cfg.sfGap);
-      const stand = { x: part.x + ux * (part.r + cl.r + gap), y: part.y + uy * (part.r + cl.r + gap) };
-      const back = { x: part.x + ux * (part.r + cl.r + gap * 2.2), y: part.y + uy * (part.r + cl.r + gap * 2.2) };
+      const edge = d - part.r - cr;
+      const gap = Math.max(200, cfg.sfGap);
+      const stand = { x: part.x + ux * (part.r + cr + gap), y: part.y + uy * (part.r + cr + gap) };
+      const back = { x: part.x + ux * (part.r + cr + gap * 2.2), y: part.y + uy * (part.r + cr + gap * 2.2) };
       const aim = { x: part.x, y: part.y };
-      if (edge > gap * 3 + 500) { move(stand); W(); h.mode = `селфид: несёт ${fmt(myMass)} к тебе`; return; }
-      if (edge < gap * 0.3) { move(back); h.mode = 'селфид: слишком близко — отходит'; return; }
-      // массовый пробел + W в тебя; сразу после — курсор назад, чтобы не заплыть самому
-      if (now < sf.retreatUntil) { move(back); W(); h.mode = `селфид: вливает (${fmt(myMass)} → до ${fmt(keep)})`; return; }
-      if (now - sf.lastSplit >= cfg.sfSplitMs * rnd(0.9, 1.2) && me.length < (cfg.pieceMax === 64 ? 64 : 16) && myMass > keep * 1.6) {
-        move(aim); net.sendSplit(); sf.lastSplit = now;
-        if (now - sf.lastW >= cfg.sfEjectMs) { net.sendEject(); sf.lastW = now; }
-        sf.retreatUntil = now + Math.max(90, cfg.sfSplitMs * 0.6);
-        h.mode = `селфид: пробелит в тебя (${fmt(myMass)} → до ${fmt(keep)})`;
-        return;
-      }
-      // между пробелами — W в тебя (курсор на миг в тебя, потом на место)
-      if (now - sf.lastW >= cfg.sfEjectMs) { move(aim); net.sendEject(); sf.lastW = now; }
-      move(stand);
-      h.mode = `селфид: вливает W (${fmt(myMass)} → до ${fmt(keep)})`;
+      if (edge > gap * 2.5 + 400) { move(stand); h.mode = `селфид: несёт ${fmt(myMass)} к тебе`; return; }
+      if (edge < gap * 0.25) { move(back); h.mode = 'селфид: слишком близко — отходит'; return; }
+      wantHands(h, now);
+      if (!hasHands(h)) { move(stand); const who = handsHolderIndex(); h.mode = `селфид: у тебя — ждёт очереди${who ? ' (П' + who + ')' : ''}`; return; }
+      if (now < sf.retreatUntil) { move(back); h.mode = `селфид: вливает (${fmt(myMass)} → до ${fmt(keep)})`; return; }
+      // W в тебя: из каждой части летит шарик — при 64 частях это самый быстрый влив
+      if (now - sf.lastW >= cfg.sfEjectMs * rnd(0.85, 1.15)) { move(aim); net.sendEject(); sf.lastW = now; }
+      // пробел в тебя, если частей мало (крупные куски) — потом курсор назад, чтобы не заплыть самому
+      if (me.length < PMAX && big.mass >= Math.max(minSplit * 2, 600) && now - sf.lastSplit >= cfg.sfSplitMs * 2 * rnd(0.9, 1.2) && myMass > keep * 1.3) {
+        move(aim); net.sendSplit(); sf.lastSplit = now; sf.retreatUntil = now + Math.max(90, cfg.sfSplitMs * 0.6);
+      } else move(aim);
+      h.mode = `селфид: вливает в тебя (${fmt(myMass)} → до ${fmt(keep)})`;
     }
 
     // ---------- ФАРМ ----------
@@ -1141,7 +1161,7 @@ html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-sr
       if (best && best.nick !== fr.tgt) { fr.tgt = best.nick; fr.tgtAt = now; }
       return best;
     }
-    function farmRoamTick(h, me, big, myMass, now, rawMove, noGive) {
+    function farmRoamTick(h, me, big, myMass, now, rawMove, noGive, strict) {
       const net = h.session.net;
       const fr = h.fr || (h.fr = { phase: 'eat', ang: Math.random() * Math.PI * 2, want: null, wantAt: 0, t: now, giveAt: 0, tgt: null, tgtAt: 0, extra: 0, nextSplit: now + rnd(6000, 12000), burst: 0, burstAt: 0, seq: 0, seqAt: 0, seqAim: null, retreatUntil: 0, tries: 0, roam: null, roamAt: 0 });
       const PMAX = cfg.pieceMax === 64 ? 64 : 16;
@@ -1175,7 +1195,7 @@ html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-sr
       }
       if (now < fr.retreatUntil) { go(); h.mode = `фарм: отдал — отплывает (${fmt(myMass)})`; return; } // курсор от него: свои остатки не заплывают
       if (fr.burst > 0) {
-        if (now - fr.burstAt >= 95) { go(); net.sendSplit(); fr.burst--; fr.burstAt = now; } else go();
+        if (now - fr.burstAt >= 95) { go(); net.sendSplit(); fr.burst--; fr.burstAt = now; if (fr.burst <= 0) releaseHands(h, now); } else go();
         h.mode = `фарм: пробелы для сбора (${me.length} част.)`;
         return;
       }
@@ -1189,7 +1209,9 @@ html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-sr
       fr.pos = { x: cl.x, y: cl.y, at: now };
       // другие мои компаньоны рядом — к ним не поворачиваем (не лезем друг на друга)
       const nearOthers = [];
-      for (const e of world.others) { if (fr.phase === 'give' && e.nick === fr.tgt) continue; if (dist(e, cl) - e.r - cl.r < 1300) nearOthers.push(e); }
+      const AV = strict ? 2200 : 1300; // EXP: держимся от игроков гораздо дальше — они стоят на кормушках
+      for (const e of world.others) { if (fr.phase === 'give' && e.nick === fr.tgt) continue; if (dist(e, cl) - e.r - cl.r < AV) nearOthers.push(e); }
+      if (strict) for (const f of world.feeders.values()) if (dist(f, cl) - f.r - cl.r < AV) nearOthers.push({ ...f, nick: '', pid: 'feeder:' + f.id });
       const mates = [];
       for (const o of helpers.values()) { if (o === h || !o.fr || !o.fr.pos || now - o.fr.pos.at > 1500) continue; const dd = dist(o.fr.pos, cl); if (dd < 1800) mates.push({ a: Math.atan2(o.fr.pos.y - cl.y, o.fr.pos.x - cl.x), d: dd }); }
       // штраф направления: край карты; крупный ПРЯМО на пути (коридор) — обходим, а не убегаем; вирус на пути
@@ -1202,7 +1224,8 @@ html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-sr
         for (const e of nearOthers) {
           const vx = e.x - cl.x, vy = e.y - cl.y, al = vx * ax + vy * ay;
           if (al < 0 || al > 1200 + e.r) continue;
-          if (Math.abs(vx * ay - vy * ax) < e.r + cl.r + 160) p += 4.5 * (1 - al / (1300 + e.r));
+          if (strict) { if (al > AV + e.r) continue; if (Math.abs(vx * ay - vy * ax) < e.r + cl.r + 600) p += 25 * (1 - al / (AV + 100 + e.r)); }
+          else if (Math.abs(vx * ay - vy * ax) < e.r + cl.r + 160) p += 4.5 * (1 - al / (1300 + e.r));
         }
         for (const d of danger) {
           const vx = d.e.x - cl.x, vy = d.e.y - cl.y, al = vx * ax + vy * ay;
@@ -1258,24 +1281,44 @@ html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-sr
       }
 
       // --- серия пробелов раз в 25–30 с: шире захват еды ---
-      const nSplit = PMAX === 64 ? 6 : Math.max(0, Math.min(6, Number(cfg.farmSplitN) || 0));
+      const nSplit = strict ? 0 : PMAX === 64 ? 6 : Math.max(0, Math.min(6, Number(cfg.farmSplitN) || 0)); // EXP — одним шаром, чтобы никого не задеть
       if (fr.phase === 'eat' && nSplit && now >= fr.nextSplit) {
         if (danger.some((d) => d.g < 700) || myMass < 300 || me.length >= PMAX) fr.nextSplit = now + 3000;
-        else { fr.burst = nSplit; fr.burstAt = 0; fr.nextSplit = now + rnd(25000, 30000); go(); return; }
+        else {
+          wantHands(h, now); // серия пробелов — по одному компаньону за раз, как вкладки
+          if (hasHands(h)) { fr.burst = nSplit; fr.burstAt = 0; fr.nextSplit = now + rnd(Number(cfg.farmSplitEvery) || 10000, (Number(cfg.farmSplitEvery) || 10000) + 4000); go(); return; }
+        }
       }
 
       // --- ЕДА: куда больше еды + к своей далёкой точке карты, с поправкой на поворот, край, крупных, вирусы ---
       // задел игрока (своего, чужого, бота) — живо сворачиваем вбок, а не лезем сквозь него
       if (!(fr.phase === 'give' && fr.seq)) {
         let bump = null;
-        for (const c of me) { for (const e of nearOthers) { if (dist(c, e) - c.r - e.r < 45) { bump = e; break; } } if (bump) break; }
+        if (strict) { // EXP: кто-то ближе 700 — уходим прочь от всех соседей сразу (сумма отталкиваний), до касания
+          let rx = 0, ry = 0, worst = Infinity;
+          for (const e of nearOthers) {
+            const d0 = dist(e, cl) - e.r - cl.r;
+            if (d0 >= 700) continue;
+            const wgt = (700 - Math.max(0, d0)) / 700, a = Math.atan2(cl.y - e.y, cl.x - e.x);
+            rx += Math.cos(a) * wgt; ry += Math.sin(a) * wgt; worst = Math.min(worst, d0);
+          }
+          if (worst < 700) {
+            let away = Math.atan2(ry, rx);
+            if (outside(cl.x + Math.cos(away) * 400, cl.y + Math.sin(away) * 400)) { const l = wrap(away + 0.9), r = wrap(away - 0.9); away = !outside(cl.x + Math.cos(l) * 400, cl.y + Math.sin(l) * 400) ? l : r; }
+            steer(away, worst < 300 ? 12 : 7); fr.want = fr.ang; fr.wantAt = now; go();
+            h.mode = `фарм: игрок рядом — обходит (${fmt(myMass)})`;
+            return;
+          }
+        }
+        const bumpD = strict ? 350 : 45; // EXP: сворачиваем ещё до касания
+        for (const c of me) { for (const e of nearOthers) { if (dist(c, e) - c.r - e.r < bumpD) { bump = e; break; } } if (bump) break; }
         if (bump && !(now < fr.bumpUntil)) {
           const a = Math.atan2(cl.y - bump.y, cl.x - bump.x);
           const l = wrap(a + 0.9), r = wrap(a - 0.9);
           fr.bumpAng = Math.abs(wrap(l - fr.ang)) < Math.abs(wrap(r - fr.ang)) ? l : r;
           fr.bumpUntil = now + 700; fr.want = fr.bumpAng; fr.wantAt = now;
         }
-        if (now < fr.bumpUntil) { steer(fr.bumpAng, 7); go(); h.mode = `фарм: задел игрока — сворачивает (${fmt(myMass)})`; return; }
+        if (now < fr.bumpUntil) { steer(fr.bumpAng, 7); go(); h.mode = strict ? `фарм: игрок рядом — обходит (${fmt(myMass)})` : `фарм: задел игрока — сворачивает (${fmt(myMass)})`; return; }
       }
       // ---- куда плыть: карта 4×4 участка, компаньон сам выбирает ----
       //  «участок» — на своём участке хорошо идёт масса и никого нет: остаётся и плавает по его краям
@@ -1351,18 +1394,46 @@ html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-sr
       else if (!fr.want || now - fr.wantAt > 250) {
         const score = new Float64Array(N);
         const R = 3000 + cl.r;
+        const crowd0 = []; for (const e of world.others) if (dist(e, cl) < R + e.r + 500) crowd0.push(e);
         for (const f of world.food) {
           const dx = f.x - cl.x, dy = f.y - cl.y, d = Math.hypot(dx, dy);
           if (d > R || d < 1) continue;
+          if (crowd0.length && crowd0.some((e) => Math.hypot(f.x - e.x, f.y - e.y) < e.r + cl.r + 220)) continue;
           const w = (1 + (f.r || 10) / 15) / (1 + d / 450);
           const k = Math.round(((Math.atan2(dy, dx) + Math.PI * 2) % (Math.PI * 2)) / (Math.PI * 2) * N) % N;
           score[k] += w; score[(k + 1) % N] += w * 0.5; score[(k + N - 1) % N] += w * 0.5;
         }
+        // самое густое скопление еды рядом (клетки 450×450): плывём прямо в него, а к точке участка тянет,
+        // только когда вокруг пусто
+        const G2 = 450, cells2 = new Map();
+        const crowd = []; for (const e of world.others) if (dist(e, cl) < R + e.r + 500) crowd.push(e);
+        const nearCrowd = (f) => { for (const e of crowd) if (Math.hypot(f.x - e.x, f.y - e.y) < e.r + cl.r + 220) return true; return false; };
+        for (const f of world.food) {
+          const dx = f.x - cl.x, dy = f.y - cl.y;
+          if (dx * dx + dy * dy > R * R) continue;
+          if (crowd.length && nearCrowd(f)) continue; // еда у чужих — не наша: полезем — заденем
+          const key = Math.floor(f.x / G2) + ':' + Math.floor(f.y / G2);
+          const e = cells2.get(key) || { n: 0, x: 0, y: 0 };
+          const wf = 1 + (f.r || 10) / 15;
+          e.n += wf; e.x += f.x * wf; e.y += f.y * wf; cells2.set(key, e);
+        }
+        let blob = null, bv = 0;
+        for (const e of cells2.values()) {
+          const x = e.x / e.n, y = e.y / e.n, d = Math.hypot(x - cl.x, y - cl.y);
+          const a = Math.atan2(y - cl.y, x - cl.x);
+          const v = e.n / (1 + d / 900) * (0.75 + 0.25 * Math.cos(wrap(a - fr.ang)));
+          if (v > bv && d > cl.r * 0.6) { bv = v; blob = { a, n: e.n, d }; }
+        }
+        if (blob && fr.blobA != null && Math.abs(wrap(blob.a - fr.blobA)) > 0.5 && bv < (fr.blobV || 0) * 1.25) blob = null; // не мечемся между кучками
+        if (blob) { fr.blobA = blob.a; fr.blobV = bv; } else { fr.blobA = null; fr.blobV = 0; }
+        const blobW = blob ? Math.min(1, bv / 6) : 0;
         const roamA = fr.roam ? Math.atan2(fr.roam.y - cl.y, fr.roam.x - cl.x) : null;
         const val = (k) => {
           const a = (k / N) * Math.PI * 2;
           const turn = Math.cos(wrap(a - fr.ang)); // вперёд — лучше, разворот — хуже
-          return score[k] * (0.6 + 0.4 * turn) + turn * 0.8 + (roamA == null ? 0 : 3.5 * Math.max(0, Math.cos(wrap(a - roamA)))) - penalty(a);
+          return score[k] * (0.6 + 0.4 * turn) + turn * 0.8
+            + (blob ? 7 * blobW * Math.max(0, Math.cos(wrap(a - blob.a))) ** 2 : 0)
+            + (roamA == null ? 0 : 3.5 * (1 - 0.75 * blobW) * Math.max(0, Math.cos(wrap(a - roamA)))) - penalty(a);
         };
         let bk = 0, bs = -Infinity;
         for (let k = 0; k < N; k++) { const v = val(k); if (v > bs) { bs = v; bk = k; } }
@@ -1556,7 +1627,13 @@ html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-sr
                 h.session.stores.connect.setState({ nickname: id.nickName, password: id.password });
                 h.session.net.loginPlayer(h.session.net.wsServer);
               }
-            }, (() => { const p = speedP(); const r = p.resp || [cfg.respawnMinMs, cfg.respawnMaxMs]; return r[0] + Math.random() * Math.max(0, r[1] - r[0]) + (p.stagger ? (h.index - 1) * p.stagger : 0); })()); // ультра — по очереди
+            }, (() => {
+              // спавн по одному: между нажатиями «играть» в разных вкладках — пауза на переключение
+              const p = speedP(); const r = p.resp || [cfg.respawnMinMs, cfg.respawnMaxMs];
+              const t = performance.now(), at = Math.max(t + r[0] + Math.random() * Math.max(0, r[1] - r[0]), spawnQ.next);
+              spawnQ.next = at + rnd(Math.max(150, p.sw[0] * 2), Math.max(300, p.sw[1] * 2));
+              return at - t;
+            })());
           }
         } else if (cfg.parked) {
           if (net.isOpen() && h.status !== 'parked') goSpectate(h);
@@ -1698,7 +1775,12 @@ html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-sr
       const stand = (why) => { const c = centerOf(me); move(c); h.mode = why; };
       const hm = modeOf(h);
       if (hm === 'farm') { if (slotOf(h).paused) { stand('на паузе (стоит)'); return; } farmRoamTick(h, me, big, myMass, now, rawMove); return; }
-      if (hm === 'exp') { if (slotOf(h).paused) { stand('на паузе (стоит)'); return; } expTick(h, me, big, myMass, now, rawMove); return; }
+      if (hm === 'exp') {
+        if (slotOf(h).paused) { stand('на паузе (стоит)'); return; }
+        farmRoamTick(h, me, big, myMass, now, rawMove, true, true);
+        h.mode = String(h.mode || '').replace(/^фарм:/, 'EXP:') + ' · ждёт общего влива';
+        return;
+      }
       if (!targets.length && role !== 'farm' && hm !== 'scout') { stand(`ждёт «${targetNickOf(h) || '?'}» — нет на сервере`); return; }
       // --- режимы с мини-панели: стоять / равномерно вокруг тебя; цифра 1–4 ставит одного на паузу ---
       if (slotOf(h).paused) { stand('на паузе (стоит)'); return; }
@@ -2462,6 +2544,7 @@ html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-sr
     // проверил, что никто не пробелит, — распробелился — отпустил. Следующий ждёт, пока
     // освободится, и после короткой паузы (переключить вкладку) пробелит он.
     let focus = { id: null, since: 0, freeAt: 0 };
+    const spawnQ = { next: 0 }; // очередь респаунов: не двое в одну миллисекунду
     /** Помощнику нужны клавиши прямо сейчас (держит или ждёт). */
     function wantHands(h, now) {
       if (!h.wantHands || now - h.wantHands > 250) h.wantSince = now;
@@ -2481,7 +2564,8 @@ html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-sr
       if (cur) {
         // колющий держит клавиши не дольше 1,5 с подряд, если кто-то ждёт пробел; остальные — до 6 с
         const othersWait = [...helpers.values()].some((x) => x !== cur && wants(x));
-        const limit = cur.fstate === 'hunt' && othersWait ? 1500 : 6000;
+        const giverWaits = [...helpers.values()].some((x) => x !== cur && wants(x) && x.sf && x.sf.phase === 'give' && modeOf(x) === 'selffeed');
+        const limit = cur.fstate === 'hunt' && othersWait ? 1500 : cur.sf && cur.sf.phase === 'grow' && modeOf(cur) === 'selffeed' ? (giverWaits ? 2500 : 15000) : 6000;
         if (wants(cur) && now - focus.since < limit) return; // держит, пока не закончит
         if (wants(cur)) cur.wantSince = now; // уступил — в конец очереди
         focus.id = null; focus.freeAt = now + rnd(speedP().sw[0], speedP().sw[1]);
@@ -2489,7 +2573,8 @@ html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-sr
       if (now < focus.freeAt) return; // переключение вкладки
       const cands = [...helpers.values()].filter(wants);
       if (!cands.length) return;
-      cands.sort((a, b) => (a.wantSince || now) - (b.wantSince || now)); // кто раньше начал ждать
+      const prio = (x) => (x.sf && x.sf.phase === 'give' && modeOf(x) === 'selffeed' ? 0 : 1); // селфид: влить готовое важнее, чем расти
+      cands.sort((a, b) => prio(a) - prio(b) || (a.wantSince || now) - (b.wantSince || now)); // кто раньше начал ждать
       focus = { id: cands[0].id, since: now, freeAt: 0 };
     }
     const handsHolderIndex = () => { const x = focus.id && helpers.get(focus.id); return x ? x.index : null; };
@@ -3740,12 +3825,13 @@ html.pdc-locked #pdc > :not(#pdc-lock), html.pdc-locked #pdc-hud, html.pdc-locke
   <button data-mode="stand" title="Все стоят на месте и ничего не делают"><span>⏸</span>Стоять</button>
   <button data-mode="spread" title="Встают вокруг тебя равномерно и ничего не делают"><span>✳</span>Вокруг</button>
   <button data-mode="scout" title="Компаньоны расходятся по четвертям карты и стоят — в обзоре (Tab) видно почти всю карту"><span>🛰</span>Развед.</button>
-  <button data-mode="selffeed" title="Селфид-сервер: авто-W и пробелы в тебя, себе оставляют 10к"><span>♻</span>Селфид</button>
-  <button data-mode="exp" title="Hardcore EXP: каждый находит свою кормушку («пиццу»), раскармливает её пробелами до 5400, потом встаёт сверху 1 шаром и жмёт в неё авто-W"><span>🍕</span>EXP</button>
+  <button data-mode="selffeed" title="Селфид-сервер: по очереди распробеливаются до 64 частей и W в себя (масса растёт снежным комом), потом вливают в приниматора"><span>♻</span>Селфид</button>
+  <button data-mode="exp" title="Hardcore EXP: плавают по карте и едят еду, обходя игроков и кормушки далеко стороной; по кнопке «🌊 Общий влив» все вливают в приниматора"><span>🍕</span>EXP</button>
   <button data-mode="farm" title="Плавают по карте и собирают еду до 6к, потом отдают всем на карте или приниматорам (настройки — «Кого кормим»)"><span>🌾</span>Фарм</button>
   <div class="sep"></div>
   <div class="keys" data-mkeys></div>
   <div class="cap">1–4: пауза</div>
+  <button data-pour style="grid-column:1/-1;display:none;margin-top:4px;padding:6px 8px;border-radius:8px;border:1px solid #2f6fa8;background:#10202f;color:#cfe6ff;font:700 12px system-ui,sans-serif;cursor:pointer">🌊 Общий влив</button>
 </div>`;
       document.body.appendChild(wrap);
       const $c = (s) => wrap.querySelector(s);
@@ -3792,6 +3878,30 @@ html.pdc-locked #pdc > :not(#pdc-lock), html.pdc-locked #pdc-hud, html.pdc-locke
         renderTeam();
         toast({ feed: 'Режим: влив', stand: 'Режим: стоять', spread: 'Режим: вокруг тебя', scout: 'Режим: разведка — смотри обзор (Tab)', selffeed: 'Режим: селфид', exp: `Режим: EXP — ищут кормушки, раскармливают до ${kk(cfg.expTarget || 5400)}, потом авто-W сверху`, farm: `Режим: фарм — собирают до ${kk(cfg.farmTo || 6000)} и отдают ${cfg.farmGive === 'recv' ? 'приниматорам' : 'всем на карте'}` }[m]);
       };
+      // ---- 🌊 Общий влив (EXP): все компаньоны клана идут вливать в приниматора ----
+      const pourBtn = $c('[data-pour]');
+      const expActive = () => cfg.cmode === 'exp' || cfg.slots.some((sl) => sl.mode === 'exp');
+      const startPour = (on, by, ms) => {
+        try { window.PDMB && window.PDMB.pourAll(on, ms || 90000, by); } catch {}
+        toast(on ? `🌊 Общий влив${by ? ' — ' + by : ''}: компаньоны идут вливать в приниматора` : `🌊 Общий влив окончен${by ? ' — ' + by : ''}: снова плавают`);
+        syncPour();
+      };
+      function syncPour() {
+        if (!pourBtn) return;
+        const st = (window.PDMB && window.PDMB.pourState && window.PDMB.pourState()) || { on: false };
+        pourBtn.style.display = expActive() || st.on ? 'block' : 'none';
+        pourBtn.textContent = st.on ? `🌊 Общий влив: ${st.left} с — нажми, чтобы остановить` : '🌊 Общий влив (всем в клане)';
+        pourBtn.style.background = st.on ? '#1d4f7a' : '#10202f';
+      }
+      setInterval(syncPour, 1000);
+      if (pourBtn) pourBtn.onclick = (e) => {
+        e.stopPropagation(); pourBtn.blur();
+        const on = !((window.PDMB && window.PDMB.pourState && window.PDMB.pourState().on));
+        const me = myNick() || 'кто-то';
+        startPour(on, me);
+        try { if (typeof window.__pdcPublish === 'function') window.__pdcPublish({ t: 'pour', on, by: me, ts: Date.now() }); } catch {}
+      };
+      window.__pdcPour = startPour;
       $c('#pdc-modes').addEventListener('click', (e) => {
         const b = e.target.closest('button,[data-k]'); if (!b) return;
         if (b.blur) b.blur();
@@ -4032,6 +4142,7 @@ html.pdc-locked #pdc > :not(#pdc-lock), html.pdc-locked #pdc-hud, html.pdc-locke
         return sent;
       }
       async function publish(m) { if (!clan.key || locked()) return false; return post({ v: 3, e: await encB(clan.key, te.encode(JSON.stringify(m))) }); }
+      window.__pdcPublish = (m) => publish({ ...m, cid: clan.cid }); // для кнопок вне клан-блока (общий влив)
       // настройка клана (пароль/бан-лист), подписанная админом: новее — заменяет старую
       async function applyCfg(env, seenAt) {
         const p = await verifyP(env);
@@ -4357,6 +4468,14 @@ html.pdc-locked #pdc > :not(#pdc-lock), html.pdc-locked #pdc-hud, html.pdc-locke
         }
         // --- управление компаньоном: команды адресные (to = кому) ---
         if (['take', 'took', 'deny', 'rc', 'rel', 'rcend'].includes(m.t)) { onRemote(m); return; }
+        // --- 🌊 общий влив от любого в клане ---
+        if (m.t === 'pour') {
+          if (Math.abs(Date.now() - Number(m.ts)) > 60000 || Number(m.ts) <= (clan.lastPourTs || 0)) return;
+          clan.lastPourTs = Number(m.ts);
+          if (m.cid === clan.cid) return;
+          try { window.__pdcPour && window.__pdcPour(!!m.on, String(m.by || '?').slice(0, 20)); } catch {}
+          return;
+        }
         // --- секретный чат клана ---
         if (m.t === 'chat') { if (m.cid !== clan.cid) addChat(String(m.nick || '?').slice(0, 20), String(m.text || '').slice(0, 200), false); return; }
         // --- приниматоры: выбрать может любой в клане ---
@@ -5455,7 +5574,12 @@ html.pdc-locked #pdc > :not(#pdc-lock), html.pdc-locked #pdc-hud, html.pdc-locke
       console.log('[client] PetriDish Client ' + VERSION + ' готов');
     })();
 
-    window.PDMB = { helpers, cfg: () => cfg, cycle };
+    window.PDMB = {
+      helpers, cfg: () => cfg, cycle,
+      // общий влив (EXP): on — на ms миллисекунд (по умолчанию 90 с), off — сразу назад бродить
+      pourAll(on, ms, by) { pour.until = on ? performance.now() + (Number(ms) || 90000) : 0; pour.by = String(by || ''); helpers.forEach((h) => { h.fstate = 'start'; h.plan = null; h.fr = null; }); return pourOn(); },
+      pourState: () => ({ on: pourOn(), left: Math.max(0, Math.round((pour.until - performance.now()) / 1000)), by: pour.by }),
+    };
     console.log('[pdmb] Мультибокс+ ' + VERSION + ' загружен');
   }
 })();
