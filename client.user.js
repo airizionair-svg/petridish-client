@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PetriDish Client (bact.io)
 // @namespace    petridish-client
-// @version      2.9.2
+// @version      2.9.3
 // @description  Клиент для клана: лёгкая графика, чистый экран, без ЛК, компаньоны (рес-влив) на клавишах 1–4, кнопка «Все ко мне» для лидера.
 // @match        https://bact.io/*
 // @match        https://io.petridish.pw/*
@@ -24,7 +24,7 @@
   'use strict';
 
   // ---------------- настройки ----------------
-  const VERSION = '2.9.2';
+  const VERSION = '2.9.3';
   const CLIENT = true;
   const KEY = CLIENT ? 'pdclient.settings.v1' : 'pdmb.settings.v4';
   const MAX_WINDOWS = 5; // как в EXE: основное + 4
@@ -741,6 +741,13 @@ html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-sr
      *  по дороге к вирусу иногда 1–2 пробела вперёд (не ползёт одним шаром). */
     function pickHuntStyle(h, from) {
       const mass = from.mass || 0;
+      // турбо — «бешеный укол», как на видео: всегда веером на 3–4 куска и W из всех сразу, без раздумий
+      // 16–32 куска: одно нажатие W — и из всех сразу летит в вирус, он стреляет мгновенно (как у тебя на видео).
+      // Варианты каждый раз немного разные: сколько раз делиться и сколько пробелов по дороге.
+      if (speedP().rage && mass >= 900) {
+        const n = mass >= 4000 ? (Math.random() < 0.6 ? 5 : 4) : mass >= 2000 ? 4 : 3;
+        return { style: 'fan', fanSplits: n, travelSplits: Math.random() < 0.7 ? 2 : 1, fanDone: 0, rage: true };
+      }
       const fanOk = mass >= 1800;
       const style = fanOk && Math.random() < 0.55 ? 'fan' : 'solo';
       return { style, fanSplits: style === 'fan' ? (mass >= 6000 && Math.random() < 0.5 ? 2 : 1) : 0, travelSplits: Math.random() < 0.65 ? rndInt(1, 2) : 0, fanDone: 0 };
@@ -813,7 +820,7 @@ html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-sr
       ultra: { gapFix: [0.25, 0.38], burst: 10, sw: [0, 50], turn: 0.18, resp: [200, 500], delay: 0, stagger: 0, pop: true },
       // турбо = как человек с 5 вкладками на пределе: переключение 8–25 мс, пробел каждые ~35–50 мс,
       // старт после смерти почти сразу; всё равно по одному (клавиши жмёт один компаньон за раз)
-      turbo: { gapFix: [0.3, 0.45], burst: Number(globalThis.__pdcTB) || 6, sw: [8, 25], turn: 0.05, resp: [60, 160], delay: 0, stagger: 0, pop: true, spawnGap: [40, 90], farmGap: 45 },
+      turbo: { gapFix: [0.3, 0.45], burst: Number(globalThis.__pdcTB) || 6, sw: [8, 25], turn: 0.05, resp: [60, 160], delay: 0, stagger: 0, pop: true, spawnGap: [40, 90], farmGap: 45, rage: true },
     };
     const speedP = () => SPEEDS[cfg.speed] || SPEEDS.slow;
     const explodeOn = () => !!cfg.explode || !!speedP().pop;
@@ -2772,7 +2779,8 @@ html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-sr
       const dx = virus.x - part.x, dy = virus.y - part.y, len = Math.hypot(dx, dy) || 1;
       const ux = dx / len, uy = dy / len;
       const p = { x: virus.x + ux * k, y: virus.y + uy * k };
-      const tol = Math.max(cfg.standTolerance * 1.3, cl.r * 0.45);
+      const rage = !!h.plan.rage;
+      const tol = rage ? Math.max(cfg.standTolerance * 2.5, cl.r * 0.9) : Math.max(cfg.standTolerance * 1.3, cl.r * 0.45);
       const off = dist(cl, p);
       // угол между «помощник → вирус» и «вирус → часть»
       const ax = virus.x - cl.x, ay = virus.y - cl.y, al = Math.hypot(ax, ay) || 1;
@@ -2785,7 +2793,7 @@ html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-sr
         const wp = detour(h, cl, p, cl.r, big, -1);
         // по дороге — пробел-другой вперёд, как человек (только если путь прямой и вирус далеко)
         const far = dist(cl, p) - cl.r;
-        if (h.plan.travelSplits > 0 && wp === p && far > 2600 && me.length <= 2 && cl.mass >= 1200 && now - (h.lastSplit || 0) > 700) {
+        if (h.plan.travelSplits > 0 && wp === p && far > (rage ? 1600 : 2600) && me.length <= 2 && cl.mass >= 1200 && now - (h.lastSplit || 0) > (rage ? 250 : 700)) {
           wantHands(h, now);
           if (hasHands(h)) { move(p); h.session.net.sendSplit(); h.lastSplit = now; h.plan.travelSplits--; releaseHands(h, now); h.mode = `→ к вирусу · пробел вперёд${hop}`; return true; }
         }
@@ -2803,17 +2811,17 @@ html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-sr
       const laneOk = me.length === 1 || onLane / total >= 0.6;
       const still = (h.speed || 0) < cfg.stillSpeed;
       const waited = now - (h.settleAt || now);
-      if (h.phase === 'settle' && fan && h.plan.fanDone < h.plan.fanSplits && (angle <= cfg.alignDeg * 2.5 || waited > 1500)) {
+      if (h.phase === 'settle' && fan && h.plan.fanDone < h.plan.fanSplits && (angle <= cfg.alignDeg * 2.5 || waited > (rage ? 150 : 1500))) {
         // веер: пробел поперёк линии — куски встают рядом друг с другом за вирусом
         wantHands(h, now);
         if (!hasHands(h)) { move(p); h.mode = `у вируса — ждёт клавиши (веер)${hop}`; return true; }
-        if (now - (h.lastSplit || 0) > 260) {
+        if (now - (h.lastSplit || 0) > (rage ? 70 : 260)) {
           const side = h.plan.fanDone % 2 === 0 ? 1 : -1;
           let bigP0 = me[0]; for (const c of me) if (c.mass > bigP0.mass) bigP0 = c;
           move({ x: bigP0.x + (-uy) * side * 500, y: bigP0.y + ux * side * 500 });
           h.session.net.sendSplit(); h.lastSplit = now; h.plan.fanDone++;
           // куски на этих серверах слипаются почти сразу — бьём W из всех сразу после последнего пробела
-          if (h.plan.fanDone >= h.plan.fanSplits) { h.phase = 'shoot'; h.fanShootUntil = now + 900; }
+          if (h.plan.fanDone >= h.plan.fanSplits) { h.phase = 'shoot'; h.fanShootUntil = now + (rage ? 4000 : 900); }
         }
         h.mode = `распробеливается веером у вируса${hop}`;
         return true;
@@ -2821,7 +2829,7 @@ html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-sr
       if (h.phase === 'settle') {
         move(p);
         const fanReady = !fan || h.plan.fanDone >= h.plan.fanSplits;
-        if (fanReady && ((still && angle <= cfg.alignDeg && (laneOk || fan)) || waited > 2500)) h.phase = 'shoot';
+        if (fanReady && ((still && angle <= cfg.alignDeg && (laneOk || fan)) || waited > (rage ? 250 : 2500) || (rage && angle <= cfg.alignDeg * 2.5))) h.phase = 'shoot';
         else { h.mode = !laneOk ? 'собирается в линию' : angle > cfg.alignDeg ? 'выравнивается' : 'тормозит перед уколом'; return true; }
       }
       // выстрел: курсор в сам вирус (W из куска летит в вирус, вирус — дальше в часть)
@@ -2848,7 +2856,7 @@ html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-sr
       const fanBurst = fan && now < (h.fanShootUntil || 0); // веер: частые W, пока куски не слиплись
       if (now - h.lastEject >= (fanBurst ? 45 : cfg.ejectIntervalMs * rnd(0.85, 1.25))) {
         // промах: 4 выстрела подряд, а вирус не потяжелел — подойти ближе и перецелиться
-        if (h.shotsSinceGain >= 4 && virus.mass <= (h.lastVirusMass || 0)) {
+        if (h.shotsSinceGain >= (rage ? 9 : 4) && virus.mass <= (h.lastVirusMass || 0)) {
           h.missed = (h.missed || 0) + 1; h.shotsSinceGain = 0; h.phase = 'go';
           h.mode = `мимо — поправляет прицел${hop}`;
           return true;
