@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PetriDish Client (bact.io)
 // @namespace    petridish-client
-// @version      2.9.3
+// @version      2.9.4
 // @description  Клиент для клана: лёгкая графика, чистый экран, без ЛК, компаньоны (рес-влив) на клавишах 1–4, кнопка «Все ко мне» для лидера.
 // @match        https://bact.io/*
 // @match        https://io.petridish.pw/*
@@ -24,7 +24,7 @@
   'use strict';
 
   // ---------------- настройки ----------------
-  const VERSION = '2.9.3';
+  const VERSION = '2.9.4';
   const CLIENT = true;
   const KEY = CLIENT ? 'pdclient.settings.v1' : 'pdmb.settings.v4';
   const MAX_WINDOWS = 5; // как в EXE: основное + 4
@@ -145,6 +145,7 @@
     keysAlways: true, // E/Q работают и вне режима карты (выкл — только в режиме карты, игре клавиши не мешают)
     rememberPasswords: true, // выкл — пароли живут только до закрытия вкладки и не пишутся в localStorage
     autoRetryMs: 60000, // отклонённый помощник пробует снова через минуту (0 — никогда)
+    pourAlways: true, // не ждать: нет свободной части — лить в любую (колющие при этом колют)
     capFeedOthers: false, // ты весь в лимите — кормить других игроков (обычно выкл.: всё только тебе/приниматору)
     joinGapMs: [3000, 7000], // заходят за тобой по одному: пауза между входами 3–7 с
     mapMode: false,
@@ -822,7 +823,10 @@ html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-sr
       // старт после смерти почти сразу; всё равно по одному (клавиши жмёт один компаньон за раз)
       turbo: { gapFix: [0.3, 0.45], burst: Number(globalThis.__pdcTB) || 6, sw: [8, 25], turn: 0.05, resp: [60, 160], delay: 0, stagger: 0, pop: true, spawnGap: [40, 90], farmGap: 45, rage: true },
     };
-    const speedP = () => SPEEDS[cfg.speed] || SPEEDS.slow;
+    // 2.9.4: темпов больше нет — у всех один «максимум»: колют надёжно, как в Ультра, а переключение,
+    // респаун и серии — как в Турбо. Клавиши по-прежнему жмёт один компаньон за раз (как вкладки).
+    SPEEDS.max = { gapFix: [0.3, 0.5], burst: 6, sw: [30, 80], turn: 0.08, resp: [120, 300], delay: 0, stagger: 0, pop: true, spawnGap: [60, 140], farmGap: 55 };
+    const speedP = () => (globalThis.__pdcSpeed && SPEEDS[globalThis.__pdcSpeed]) || SPEEDS.max;
     const explodeOn = () => !!cfg.explode || !!speedP().pop;
     const splitGap = (h) => { const p = speedP(); if (p.gapFix) return cfg.splitIntervalMs * rnd(p.gapFix[0], p.gapFix[1]); const t = temperOf(h); return cfg.splitIntervalMs * rnd(t.gap[0], t.gap[1]) * p.gapMul; };
     /** Сколько пробелов в серии по темпераменту (максимум 10 — дальше сервер всё равно не делит). */
@@ -1859,12 +1863,12 @@ html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-sr
         const tf = feedTargetFor(h, targets, cl);
 
         if (h.fstate === 'start') {
-          h.tactic = cfg.recordMode ? 'rush' : pickWeighted(cfg.tactics);
-          h.temper = pickTemper(); h.rebursts = temperOf(h).rebursts;
+          h.tactic = 'rush'; // 2.9.4: всегда рывок — без «идёт за тобой», «эскорт», «подкормиться» и т.п.
+          h.temper = 'sharp'; h.rebursts = temperOf(h).rebursts;
           h.moveStyle = pickWeighted(cfg.moveStyles); h.styleSide = Math.random() < 0.5 ? 1 : -1;
           h.lifeDelayUntil = now + rnd(0, speedP().delay);
-          h.travelSplits = h.temper === 'sharp' ? 2 : h.temper === 'normal' ? (Math.random() < 0.5 ? 1 : 0) : 0;
-          h.approachAt = cfg.splitDistance * rnd(0.6, 1.4);
+          h.travelSplits = 2;
+          h.approachAt = cfg.splitDistance * rnd(1.0, 1.4); // пробелы чуть раньше — не подползает вплотную
           h.tacticUntil = now + (h.tactic === 'farm' ? rnd(2000, 5000) : h.tactic === 'escort' ? rnd(1500, 4000) : h.tactic === 'shadow' ? rnd(1500, 3500) : 0);
           h.zigPhase = rnd(0, Math.PI * 2);
           setState('plan');
@@ -2009,15 +2013,20 @@ html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-sr
         }
         if (h.fstate === 'burst') {
           // на пути к твоей части чужой крупный — куски улетят ему: сначала обходим, пробелы — потом
-          const close = cfg.avoid !== false && world.others.length ? enemyClose(h, me, big) : null;
+          const close = cfg.avoid === 'always' && world.others.length ? enemyClose(h, me, big) : null; // жёстко: не ждём, пока чужой отойдёт
           if (close) { move(aim); h.mode = `рядом «${close.nick || '?'}» — пробелы, как отойдёт`; return; } // вплотную к чужому — не делимся вообще
-          if (cfg.avoid !== false && world.others.length && avoidEnemies(h, centerOf(me), aim, big) !== aim) {
+          if (cfg.avoid === 'always' && world.others.length && avoidEnemies(h, centerOf(me), aim, big) !== aim) {
             if (!h.blockSince) h.blockSince = now;
             if (now - h.blockSince < 4000) { move(aim); h.mode = `обходит «${h.avoiding}», пробелы потом`; return; }
           } else h.blockSince = 0;
           rawMove(aim);
           wantHands(h, now);
-          if (!hasHands(h)) { const who = handsHolderIndex(); h.mode = who ? `ждёт пробел (пробелит П${who})` : 'ждёт пробел'; return; }
+          if (!hasHands(h)) {
+            // не стоим без дела: клавиши заняты — просто заплываем в твою свободную часть (она нас съест целиком)
+            let bigM = 0; for (const c of me) bigM = Math.max(bigM, c.mass);
+            if (t2 && !isCapped(t2) && t2.mass > bigM * 1.35 && !isSat(ownerNick, now)) { rawMove({ x: t2.x, y: t2.y }); h.mode = 'клавиши заняты — заплывает в тебя'; return; }
+            const who = handsHolderIndex(); h.mode = who ? `ждёт пробел (пробелит П${who})` : 'ждёт пробел'; return;
+          }
           if (h.burstLeft > 0 && now - h.lastSplit >= (h.nextGap || 0)) { h.lastSplit = now; h.nextGap = splitGap(h); h.burstLeft--; net.sendSplit(); }
           const tl = temperOf(h).label;
           h.mode = `пробелы ${h.burstTotal - h.burstLeft}/${h.burstTotal}${tl ? ' · ' + tl : ''}`;
@@ -2374,6 +2383,9 @@ html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-sr
     const isCapped = (c) => { const cap = effCap(); return c.mass >= cap - Math.max(400, cap * 0.015); }; // 32 500 → от ~32 000 уже «полная»
     function feedTargetFor(h, targets, from) {
       if (cfg.cmd.noWaste === false) return nearest(targets, from); // «не кормить в лимит» — всегда, и без командира
+      // 2.9.4: не ждём «фуллку» — свободная часть есть: в ближайшую свободную; нет — просто в ближайшую любую
+      // (на MegaSplit полная часть сама делится, пока частей меньше 64 — масса не пропадает)
+      if (cfg.pourAlways !== false && targets.length) { const open = targets.filter((c) => !isCapped(c)); return nearest(open.length ? open : targets, from); }
       if (h && isSat(targetNickOf(h), performance.now())) return null; // масса у него не растёт — как будто всё в лимите
       const open = targets.filter((c) => !isCapped(c));
       return open.length ? nearest(open, from) : null; // null — все части в потолке
@@ -2576,7 +2588,8 @@ html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-sr
         // колющий держит клавиши не дольше 1,5 с подряд, если кто-то ждёт пробел; остальные — до 6 с
         const othersWait = [...helpers.values()].some((x) => x !== cur && wants(x));
         const giverWaits = [...helpers.values()].some((x) => x !== cur && wants(x) && x.sf && x.sf.phase === 'give' && modeOf(x) === 'selffeed');
-        const limit = cur.fstate === 'hunt' && othersWait ? 1500 : cur.sf && cur.sf.phase === 'grow' && modeOf(cur) === 'selffeed' ? (giverWaits ? 2500 : 15000) : 6000;
+        // никто не стоит без дела: если кто-то ждёт клавиши — держим не дольше ~0,7 с, потом очередь дальше
+        const limit = cur.sf && cur.sf.phase === 'grow' && modeOf(cur) === 'selffeed' ? (giverWaits ? 2500 : 15000) : othersWait ? (cur.fstate === 'hunt' ? 600 : 700) : 6000;
         if (wants(cur) && now - focus.since < limit) return; // держит, пока не закончит
         if (wants(cur)) cur.wantSince = now; // уступил — в конец очереди
         focus.id = null; focus.freeAt = now + rnd(speedP().sw[0], speedP().sw[1]);
@@ -2829,7 +2842,7 @@ html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-sr
       if (h.phase === 'settle') {
         move(p);
         const fanReady = !fan || h.plan.fanDone >= h.plan.fanSplits;
-        if (fanReady && ((still && angle <= cfg.alignDeg && (laneOk || fan)) || waited > (rage ? 250 : 2500) || (rage && angle <= cfg.alignDeg * 2.5))) h.phase = 'shoot';
+        if (fanReady && ((still && angle <= cfg.alignDeg && (laneOk || fan)) || waited > (rage ? 250 : 500) || angle <= cfg.alignDeg * 2)) h.phase = 'shoot'; // быстро: не ждём полной остановки
         else { h.mode = !laneOk ? 'собирается в линию' : angle > cfg.alignDeg ? 'выравнивается' : 'тормозит перед уколом'; return true; }
       }
       // выстрел: курсор в сам вирус (W из куска летит в вирус, вирус — дальше в часть)
@@ -3806,7 +3819,7 @@ html.pdc-locked #pdc > :not(#pdc-lock), html.pdc-locked #pdc-hud, html.pdc-locke
     <button class="big" data-power></button>
     <button class="sm" data-close style="width:100%;margin-top:5px;padding:6px 0;display:none" title="Отключить компаньонов от сервера совсем">✕ Закрыть компаньонов</button>
     <div data-admrow></div>
-    <div class="spd" data-spd title="Темп компаньонов">
+    <div class="spd" data-spd title="Темп компаньонов" style="display:none">
       <button data-s="slow" title="Как было: спокойные серии пробелов">🐢<br>Медленно</button>
       <button data-s="mid" title="Чуть быстрее распробеливаются">🚶<br>Средне</button>
       <button data-s="fast" title="По очереди, но каждый по 10 пробелов и сразу в часть">🏃<br>Быстро</button>
@@ -3892,6 +3905,13 @@ html.pdc-locked #pdc > :not(#pdc-lock), html.pdc-locked #pdc-hud, html.pdc-locke
         renderTeam();
         toast({ feed: 'Режим: влив', stand: 'Режим: стоять', spread: 'Режим: вокруг тебя', scout: 'Режим: разведка — смотри обзор (Tab)', selffeed: 'Режим: селфид', exp: `Режим: EXP — ищут кормушки, раскармливают до ${kk(cfg.expTarget || 5400)}, потом авто-W сверху`, farm: `Режим: фарм — собирают до ${kk(cfg.farmTo || 6000)} и отдают ${cfg.farmGive === 'recv' ? 'приниматорам' : 'всем на карте'}` }[m]);
       };
+      // после 🎣 байта: ты зашёл играть (своя клетка появилась) — компаньоны сами из наблюдения в игру
+      setInterval(() => {
+        try {
+          if (!window.__pdcBaitParked || window.__pdcBait) return;
+          if (PD.primary.app.ownedCells.length > 0 && cfg.enabled && cfg.parked) { window.__pdcBaitParked = false; unparkHelpers(); toast('Ты в игре — компаньоны вернулись из наблюдения'); }
+        } catch {}
+      }, 1000);
       // ---- 🌊 Общий влив (EXP): все компаньоны клана идут вливать в приниматора ----
       const pourBtn = $c('[data-pour]');
       const expActive = () => cfg.cmode === 'exp' || cfg.slots.some((sl) => sl.mode === 'exp');
@@ -4638,6 +4658,7 @@ html.pdc-locked #pdc > :not(#pdc-lock), html.pdc-locked #pdc-hud, html.pdc-locke
           if (cfg.slots.some((sl) => sl.on)) {
             if (!cfg.enabled) { cfg.parked = true; cfg.enabled = true; saveCfg(); try { syncHelperCount(); } catch {} try { renderCards(); } catch {} }
             else if (!cfg.parked) parkHelpers();
+            window.__pdcBaitParked = true; // как только сам начнёшь играть — компаньоны сами вернутся в игру
           }
         } catch {}
         // сам — сразу наблюдателем на этот сервер (компаньоны следом, без очереди)
