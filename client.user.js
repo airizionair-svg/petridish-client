@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PetriDish Client (bact.io)
 // @namespace    petridish-client
-// @version      2.9.0
+// @version      2.9.1
 // @description  Клиент для клана: лёгкая графика, чистый экран, без ЛК, компаньоны (рес-влив) на клавишах 1–4, кнопка «Все ко мне» для лидера.
 // @match        https://bact.io/*
 // @match        https://io.petridish.pw/*
@@ -24,7 +24,7 @@
   'use strict';
 
   // ---------------- настройки ----------------
-  const VERSION = '2.9.0';
+  const VERSION = '2.9.1';
   const CLIENT = true;
   const KEY = CLIENT ? 'pdclient.settings.v1' : 'pdmb.settings.v4';
   const MAX_WINDOWS = 5; // как в EXE: основное + 4
@@ -111,7 +111,7 @@
     explodeMaxMass: 32500,
     parked: false, // «Остановить»: компаньоны отдали всю массу и сидят в наблюдении (не отключаются)
     huntLevel: 1, // сколько компаньонов колют одновременно: 1–4 (каждый своим вирусом)
-    speed: 'slow', // темп компаньонов: slow (как было) / mid / fast / ultra
+    speed: 'slow', // темп компаньонов: slow (как было) / mid / fast / ultra / turbo
     reburstMinMass: 2500, // склеился в шар больше этого — снова пробелы
     avoid: true, // обходить крупных чужих стороной
     explode2: false, // второй диапазон масс для укола (например 30000–32500 вдобавок к 20000–22500)
@@ -811,6 +811,9 @@ html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-sr
       mid: { gapMul: 0.65, burst: 0, burstAdd: 1, sw: [80, 170], turn: 0.65, resp: [600, 1300], delay: 120, stagger: 0 },
       fast: { gapFix: [0.35, 0.55], burst: 10, sw: [40, 100], turn: 0.35, resp: [350, 800], delay: 0, stagger: 0 },
       ultra: { gapFix: [0.25, 0.38], burst: 10, sw: [0, 50], turn: 0.18, resp: [200, 500], delay: 0, stagger: 0, pop: true },
+      // турбо = как человек с 5 вкладками на пределе: переключение 8–25 мс, пробел каждые ~35–50 мс,
+      // старт после смерти почти сразу; всё равно по одному (клавиши жмёт один компаньон за раз)
+      turbo: { gapFix: [0.3, 0.45], burst: Number(globalThis.__pdcTB) || 6, sw: [8, 25], turn: 0.05, resp: [60, 160], delay: 0, stagger: 0, pop: true, spawnGap: [40, 90], farmGap: 45 },
     };
     const speedP = () => SPEEDS[cfg.speed] || SPEEDS.slow;
     const explodeOn = () => !!cfg.explode || !!speedP().pop;
@@ -1195,7 +1198,7 @@ html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-sr
       }
       if (now < fr.retreatUntil) { go(); h.mode = `фарм: отдал — отплывает (${fmt(myMass)})`; return; } // курсор от него: свои остатки не заплывают
       if (fr.burst > 0) {
-        if (now - fr.burstAt >= 95) { go(); net.sendSplit(); fr.burst--; fr.burstAt = now; if (fr.burst <= 0) releaseHands(h, now); } else go();
+        if (now - fr.burstAt >= (speedP().farmGap || 95)) { go(); net.sendSplit(); fr.burst--; fr.burstAt = now; if (fr.burst <= 0) releaseHands(h, now); } else go();
         h.mode = `фарм: пробелы для сбора (${me.length} част.)`;
         return;
       }
@@ -1631,7 +1634,7 @@ html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-sr
               // спавн по одному: между нажатиями «играть» в разных вкладках — пауза на переключение
               const p = speedP(); const r = p.resp || [cfg.respawnMinMs, cfg.respawnMaxMs];
               const t = performance.now(), at = Math.max(t + r[0] + Math.random() * Math.max(0, r[1] - r[0]), spawnQ.next);
-              spawnQ.next = at + rnd(Math.max(150, p.sw[0] * 2), Math.max(300, p.sw[1] * 2));
+              spawnQ.next = at + (p.spawnGap ? rnd(p.spawnGap[0], p.spawnGap[1]) : rnd(Math.max(150, p.sw[0] * 2), Math.max(300, p.sw[1] * 2)));
               return at - t;
             })());
           }
@@ -3777,10 +3780,11 @@ html.pdc-locked #pdc > :not(#pdc-lock), html.pdc-locked #pdc-hud, html.pdc-locke
 #pdc .modal textarea,#pdc .modal input[type=text]{width:100%;background:#0a0c10;color:#e6ebf2;border:1px solid #2a2e36;border-radius:7px;padding:7px;font:12px/1.35 ui-monospace,monospace;user-select:text}
 #pdc .modal textarea{height:74px;resize:vertical}
 #pdc [data-mapbtn].on{background:#1d6b42;color:#fff}
-#pdc .spd{display:grid;grid-template-columns:repeat(4,1fr);gap:3px;margin-top:6px}
+#pdc .spd{display:grid;grid-template-columns:repeat(5,1fr);gap:3px;margin-top:6px}
 #pdc .spd button{padding:4px 0;background:#161a20;color:#9aa4b2;font-size:10.5px;line-height:1.15;border-radius:6px}
 #pdc .spd button.on{background:#1d6b42;color:#fff}
 #pdc .spd button[data-s="ultra"].on{background:#8a2b12}
+#pdc .spd button[data-s="turbo"].on{background:#7a1460}
 #pdc [data-ctl].on{background:#8a6a12;color:#fff}
 #pdc .modal .lbl{margin:8px 0 3px;color:#9aa4b2;font-size:12px}
 #pdmb-setup details{display:none!important}
@@ -3798,6 +3802,7 @@ html.pdc-locked #pdc > :not(#pdc-lock), html.pdc-locked #pdc-hud, html.pdc-locke
       <button data-s="mid" title="Чуть быстрее распробеливаются">🚶<br>Средне</button>
       <button data-s="fast" title="По очереди, но каждый по 10 пробелов и сразу в часть">🏃<br>Быстро</button>
       <button data-s="ultra" title="Спавн по очереди почти без пауз, по 10 быстрых пробелов, сразу в часть + колют">⚡<br>Ультра</button>
+      <button data-s="turbo" title="Как ты с 5 вкладками на пределе: переключение за миллисекунды, пробелы ~каждые 40 мс, старт сразу после смерти, колют. По-прежнему по одному">🚀<br>Турбо</button>
     </div>
     <div data-cmps style="margin-top:6px"></div>
  <button class="sm" data-sfset style="width:100%;margin-top:6px;padding:6px 8px;text-align:left;display:none" title="Настройки селфида"></button>
@@ -3860,7 +3865,7 @@ html.pdc-locked #pdc > :not(#pdc-lock), html.pdc-locked #pdc-hud, html.pdc-locke
       $c('[data-spd]').addEventListener('click', (e) => {
         const b = e.target.closest('[data-s]'); if (!b) return; b.blur();
         cfg.speed = b.dataset.s; saveCfg(); lastTeam = ''; renderTeam();
-        toast({ slow: 'Темп: медленно (как было)', mid: 'Темп: средне', fast: 'Темп: быстро — по 10 пробелов', ultra: 'Темп: ультра — быстро + колют' }[cfg.speed]);
+        toast({ slow: 'Темп: медленно (как было)', mid: 'Темп: средне', fast: 'Темп: быстро — по 10 пробелов', ultra: 'Темп: ультра — быстро + колют', turbo: 'Темп: турбо — как ты с 5 вкладками на пределе' }[cfg.speed]);
       });
       $c('[data-close]').onclick = (e) => { e.currentTarget.blur(); if (cfg.enabled) oldPower.click(); toast('Компаньоны отключены'); setTimeout(renderTeam, 50); };
       $c('[data-nicks]').onclick = (e) => { e.currentTarget.blur(); root.querySelector('[data-setup]').click(); };
