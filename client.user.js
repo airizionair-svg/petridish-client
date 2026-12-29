@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PetriDish Client (bact.io)
 // @namespace    petridish-client
-// @version      2.9.4
+// @version      2.10.0
 // @description  Клиент для клана: лёгкая графика, чистый экран, без ЛК, компаньоны (рес-влив) на клавишах 1–4, кнопка «Все ко мне» для лидера.
 // @match        https://bact.io/*
 // @match        https://io.petridish.pw/*
@@ -24,7 +24,7 @@
   'use strict';
 
   // ---------------- настройки ----------------
-  const VERSION = '2.9.4';
+  const VERSION = '2.10.0';
   const CLIENT = true;
   const KEY = CLIENT ? 'pdclient.settings.v1' : 'pdmb.settings.v4';
   const MAX_WINDOWS = 5; // как в EXE: основное + 4
@@ -145,6 +145,7 @@
     keysAlways: true, // E/Q работают и вне режима карты (выкл — только в режиме карты, игре клавиши не мешают)
     rememberPasswords: true, // выкл — пароли живут только до закрытия вкладки и не пишутся в localStorage
     autoRetryMs: 60000, // отклонённый помощник пробует снова через минуту (0 — никогда)
+    humanInput: true, // «живые руки»: мышь и клавиши как у человека с вкладками (2.10)
     pourAlways: true, // не ждать: нет свободной части — лить в любую (колющие при этом колют)
     capFeedOthers: false, // ты весь в лимите — кормить других игроков (обычно выкл.: всё только тебе/приниматору)
     joinGapMs: [3000, 7000], // заходят за тобой по одному: пауза между входами 3–7 с
@@ -742,6 +743,7 @@ html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-sr
      *  по дороге к вирусу иногда 1–2 пробела вперёд (не ползёт одним шаром). */
     function pickHuntStyle(h, from) {
       const mass = from.mass || 0;
+      if (HUMAN()) return { style: 'line', fanSplits: 0, travelSplits: 0, fanDone: 0 }; // живые руки: подплыл одним шаром и зажал W
       // турбо — «бешеный укол», как на видео: всегда веером на 3–4 куска и W из всех сразу, без раздумий
       // 16–32 куска: одно нажатие W — и из всех сразу летит в вирус, он стреляет мгновенно (как у тебя на видео).
       // Варианты каждый раз немного разные: сколько раз делиться и сколько пробелов по дороге.
@@ -978,7 +980,144 @@ html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-sr
         return origOnClose.apply(this, arguments);
       };
       session.ready.then(() => { h.ready = true; h.startedAt = performance.now(); }).catch(() => { h.status = 'error'; });
+      humanize(h);
     }
+
+    // =================== «ЖИВЫЕ РУКИ» (2.10): компаньон шлёт серверу ровно то, что шлёт настоящий клиент игрока ===================
+    // Под всей логикой: логика говорит «хочу мышь сюда / пробел / W», а наружу уходит как у человека с вкладками:
+    //  • мышь — точка на экране (в пределах монитора), едет плавно (разгон-торможение, лёгкий перелёт, дрожание руки);
+    //    серверу шлётся как в игре: 30 раз/с и только если сдвинулась, = (мышь − центр экрана)/зум + камера;
+    //  • мышью и клавишами управляет одна «вкладка» за раз; в остальных курсор замер (шар плывёт туда же),
+    //    а фоновая вкладка шлёт мышь раз в ~1 с (так браузер тормозит фоновые вкладки);
+    //  • перед каждым пробелом/W — сначала мышь (как onMouseMove() в игре); пробелы не чаще, чем может палец
+    //    (~0,1–0,2 с между нажатиями); W зажатый — пакетом «авто-W вкл/выкл», как в игре;
+    //  • переключение вкладки 0,12–0,3 с, реакция 0,15–0,3 с, после смерти «Играть» через 0,45–1,1 с.
+    const HUMAN = () => cfg.humanInput !== false;
+    const scr = () => ({ w: Math.max(800, window.innerWidth || 1920), h: Math.max(500, window.innerHeight || 1080) });
+    const lognorm = (mean, sd) => { const u = Math.max(1e-6, Math.random()), v = Math.random(); const z = Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v); const s2 = Math.log(1 + (sd * sd) / (mean * mean)); return Math.exp(Math.log(mean) - s2 / 2 + Math.sqrt(s2) * z); };
+    function camOf(h) { // камера игрока: центр своих клеток (по массе), зум — как у человека (видно ~3 своих размера)
+      const app = h.session && h.session.app; if (!app) return null;
+      let x = 0, y = 0, m = 0, R = 0;
+      const cells = [];
+      for (const id of app.ownedCells || []) { const c = app.cellsByID && app.cellsByID.get && app.cellsByID.get(id); if (c) cells.push(c); }
+      if (!cells.length) return null;
+      for (const c of cells) { const mm = Math.max(1, (c.r || 10) ** 2); x += c.x * mm; y += c.y * mm; m += mm; }
+      x /= m; y /= m;
+      for (const c of cells) R = Math.max(R, Math.hypot(c.x - x, c.y - y) + (c.r || 10));
+      const S = scr(), half = Math.max(1500, R * 3.2);
+      const hm = h.hm; const zs = (S.w / 2) / half;
+      hm.zoom = hm.zoom ? hm.zoom + (zs - hm.zoom) * 0.08 : zs; // зум меняется плавно, как колесо
+      hm.cam = hm.cam ? { x: hm.cam.x + (x - hm.cam.x) * 0.35, y: hm.cam.y + (y - hm.cam.y) * 0.35 } : { x, y }; // камера догоняет
+      return { x: hm.cam.x, y: hm.cam.y, s: hm.zoom };
+    }
+    function humanize(h) {
+      const net = h.session && h.session.net; if (!net || net.__pdcHuman) return;
+      net.__pdcHuman = true;
+      const raw = { mm: net.sendMouseMove.bind(net), sp: net.sendSplit.bind(net), ej: net.sendEject.bind(net),
+        aes: typeof net.sendAutoEjectStart === 'function' ? net.sendAutoEjectStart.bind(net) : null,
+        aet: typeof net.sendAutoEjectStop === 'function' ? net.sendAutoEjectStop.bind(net) : null };
+      const S = scr();
+      h.hm = { raw, sx: S.w / 2 + rnd(-40, 40), sy: S.h / 2 + rnd(-40, 40), goal: null, seg: null, last: null, lastAt: 0, keys: 0, keyWantAt: 0,
+        nextKeyAt: 0, ejWantAt: 0, ejHeld: false, nextEjAt: 0, focusAt: 0, readyAt: 0, steerAt: 0, trem: rnd(0, 1000) };
+      net.sendMouseMove = function (x, y) { if (!HUMAN()) return raw.mm(x, y); h.hm.goal = { x, y }; h.hm.goalAt = performance.now(); };
+      net.sendSplit = function () { if (!HUMAN()) return raw.sp(); const hm = h.hm; const now = performance.now(); if (hm.keys < 8) hm.keys++; hm.keyWantAt = now; wantHands(h, now); };
+      net.sendEject = function () { if (!HUMAN()) return raw.ej(); const hm = h.hm; const now = performance.now(); hm.ejWantAt = now; wantHands(h, now); };
+    }
+    // экранная точка, куда «рука» тянет мышь: цель логики → в экран, но не дальше края монитора
+    function goalScreen(h, cam) {
+      const hm = h.hm, S = scr();
+      if (!hm.goal || !cam) return null;
+      let gx = S.w / 2 + (hm.goal.x - cam.x) * cam.s, gy = S.h / 2 + (hm.goal.y - cam.y) * cam.s;
+      const mx = 6, dx = gx - S.w / 2, dy = gy - S.h / 2;
+      const k = Math.min(1, (S.w / 2 - mx) / Math.max(1, Math.abs(dx)), (S.h / 2 - mx) / Math.max(1, Math.abs(dy)));
+      return { x: S.w / 2 + dx * k, y: S.h / 2 + dy * k };
+    }
+    function humanStep(h, now, focused) {
+      const hm = h.hm; if (!hm) return;
+      let cam;
+      if (focused || !hm.camFrozen) { cam = camOf(h); if (cam) hm.camFrozen = { ...cam }; }
+      else cam = hm.camFrozen; // фоновая вкладка: камера замерла вместе с картинкой
+      const net = h.session.net;
+      // --- мышь ---
+      if (focused && now >= hm.focusAt) {
+        const g = goalScreen(h, cam);
+        if (g) {
+          const jump = hm.seg ? Math.hypot(g.x - hm.seg.tx, g.y - hm.seg.ty) : Infinity;
+          if (hm.seg && jump <= 120) { // цель чуть сдвинулась — рука просто доводит, жест не начинается заново
+            const dx = g.x - hm.seg.tx, dy = g.y - hm.seg.ty; hm.seg.tx += dx; hm.seg.ty += dy; hm.seg.ox += dx; hm.seg.oy += dy;
+          }
+          if (jump > 120) { // новый «жест»: длительность по закону Фиттса + немного перелёта
+            const D = Math.hypot(g.x - hm.sx, g.y - hm.sy);
+            const T = Math.max(60, (80 + 110 * Math.log2(1 + D / 40)) * rnd(0.8, 1.25));
+            const ov = D > 150 ? rnd(0.02, 0.07) : 0;
+            hm.seg = { x0: hm.sx, y0: hm.sy, tx: g.x, ty: g.y, ox: g.x + (g.x - hm.sx) * ov, oy: g.y + (g.y - hm.sy) * ov, t0: now, T };
+          }
+          const sg = hm.seg, u = Math.min(1, (now - sg.t0) / sg.T);
+          const mj = (t) => t * t * t * (10 - 15 * t + 6 * t * t); // минимальный рывок
+          let px, py;
+          if (u < 0.85) { const v = mj(u / 0.85); px = sg.x0 + (sg.ox - sg.x0) * v; py = sg.y0 + (sg.oy - sg.y0) * v; }
+          else { const v = mj((u - 0.85) / 0.15); px = sg.ox + (sg.tx - sg.ox) * v; py = sg.oy + (sg.ty - sg.oy) * v; }
+          hm.trem += 0.03; // дрожание руки ~1 px
+          hm.sx = px + Math.sin(hm.trem * 7.3) * 0.6 + Math.sin(hm.trem * 3.1) * 0.5;
+          hm.sy = py + Math.cos(hm.trem * 6.1) * 0.6 + Math.sin(hm.trem * 2.3) * 0.5;
+          hm.settled = u >= 1 || Math.hypot(g.x - hm.sx, g.y - hm.sy) < 25;
+        }
+      }
+      const rate = focused ? 1000 / 30 : rnd(900, 1150); // активная вкладка — 30/с, фоновая — ~1/с
+      const sendAim = (force) => {
+        if (!cam) return;
+        const S = scr();
+        const ax = Math.floor((hm.sx - S.w / 2) / cam.s + cam.x), ay = Math.floor((hm.sy - S.h / 2) / cam.s + cam.y);
+        if (force || !hm.last || hm.last.x !== ax || hm.last.y !== ay) { hm.raw.mm(ax, ay); hm.last = { x: ax, y: ay }; hm.lastAt = now; }
+      };
+      if (now - hm.lastAt >= rate) sendAim(false);
+      // --- клавиши: только в своей вкладке, после переключения и реакции ---
+      if (!focused) {
+        if (hm.ejHeld && hm.raw.aet) { hm.raw.aet(); hm.ejHeld = false; } // ушёл из вкладки — W отпущен
+        if (hm.keys && now - hm.keyWantAt > 900) hm.keys = 0; // момент упущен
+        return;
+      }
+      if (now < hm.readyAt) return;
+      const g2 = goalScreen(h, cam);
+      const aimed = hm.settled || !hm.seg || now - hm.seg.t0 > hm.seg.T + 80 || (g2 && Math.hypot(g2.x - hm.sx, g2.y - hm.sy) < 60);
+      if (hm.keys > 0 && now >= hm.nextKeyAt && aimed) {
+        sendAim(true); hm.raw.sp(); hm.keys--;
+        hm.nextKeyAt = now + Math.max(95, lognorm(150, 45)); // палец: ~0,1–0,2 с между пробелами
+        if (now - hm.keyWantAt > 1600) hm.keys = 0;
+      }
+      const ejOn = now - hm.ejWantAt < 170;
+      if (hm.raw.aes) {
+        if (ejOn && !hm.ejHeld) { sendAim(true); hm.raw.aes(); hm.ejHeld = true; }
+        else if (!ejOn && hm.ejHeld) { hm.raw.aet(); hm.ejHeld = false; }
+      } else if (ejOn && now >= hm.nextEjAt) { // без авто-W — как зажатая клавиша: автоповтор ~30/с
+        sendAim(true); hm.raw.ej(); hm.nextEjAt = now + (hm.ejHeld ? rnd(31, 38) : rnd(420, 520)); hm.ejHeld = true;
+      } else if (!ejOn) hm.ejHeld = false;
+    }
+    let humanPumpT = null;
+    function humanPump() {
+      if (!HUMAN()) return;
+      const now = performance.now();
+      for (const h of helpers.values()) {
+        if (h.hm && h.status !== 'alive') { h.hm.wasDead = true; continue; }
+        if (!h.hm || !h.session) continue;
+        if (h.hm.wasDead) { // только что нажал «Играть» в этой вкладке — камера и мышь уже на новом шаре
+          h.hm.wasDead = false; h.hm.camFrozen = null; h.hm.cam = null; h.hm.zoom = null; h.hm.last = null; h.hm.seg = null;
+          const S0 = scr(); h.hm.sx = S0.w / 2 + rnd(-60, 60); h.hm.sy = S0.h / 2 + rnd(-60, 60);
+        }
+        const focused = focus.id === h.id;
+        if (focused && h.hm.focusedSince !== focus.since) { // только что перешёл во вкладку
+          h.hm.focusedSince = focus.since; h.hm.focusAt = now; h.hm.readyAt = now + rnd(150, 300); h.hm.seg = null;
+        }
+        // фоновой вкладке нужен «руль»: куда логика хочет — далеко от точки, куда смотрит замерший курсор
+        if (!focused && h.hm.goal && h.hm.last) {
+          const e = Math.hypot(h.hm.goal.x - h.hm.last.x, h.hm.goal.y - h.hm.last.y);
+          h.hm.err = e / 1500;
+          if (e > 250) h.hm.steerAt = now;
+        }
+        humanStep(h, now, focused);
+      }
+    }
+    humanPumpT = setInterval(humanPump, 1000 / 60);
 
     function destroyHelperSession(h) {
       claimedParts.forEach((hid, pid) => { if (hid === h.id) claimedParts.delete(pid); });
@@ -1644,7 +1783,7 @@ html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-sr
               }
             }, (() => {
               // спавн по одному: между нажатиями «играть» в разных вкладках — пауза на переключение
-              const p = speedP(); const r = p.resp || [cfg.respawnMinMs, cfg.respawnMaxMs];
+              const p = speedP(); const r = HUMAN() ? [450, 1100] : p.resp || [cfg.respawnMinMs, cfg.respawnMaxMs]; // человек: увидел смерть → «Играть»
               const t = performance.now(), at = Math.max(t + r[0] + Math.random() * Math.max(0, r[1] - r[0]), spawnQ.next);
               spawnQ.next = at + (p.spawnGap ? rnd(p.spawnGap[0], p.spawnGap[1]) : rnd(Math.max(150, p.sw[0] * 2), Math.max(300, p.sw[1] * 2)));
               return at - t;
@@ -2573,32 +2712,47 @@ html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-sr
       if (!h.wantHands || now - h.wantHands > 250) h.wantSince = now;
       h.wantHands = now;
     }
-    const hasHands = (h) => !cfg.human || focus.id === h.id;
+    const hasHands = (h) => (!cfg.human && !HUMAN()) || focus.id === h.id;
     /** Закончил серию/укол — сразу отпускает клавиши. */
     function releaseHands(h, now) {
-      if (focus.id === h.id) { focus.id = null; focus.freeAt = now + rnd(speedP().sw[0], speedP().sw[1]); }
+      if (focus.id === h.id) { focus.id = null; focus.freeAt = now + (HUMAN() ? rnd(120, 300) : rnd(speedP().sw[0], speedP().sw[1])); }
       h.wantHands = 0;
     }
     function updateFocus(now) {
-      if (!cfg.human) { focus.id = null; return; }
+      if (!cfg.human && !HUMAN()) { focus.id = null; return; }
       const alive = (x) => x && x.session && x.status === 'alive' && !x.session.active;
-      const wants = (x) => alive(x) && now - (x.wantHands || 0) < 250;
+      const pend = (x) => HUMAN() && x.hm && (x.hm.keys > 0 || now - (x.hm.ejWantAt || 0) < 170); // рука ещё не дожала очередь
+      const wantsKeys = (x) => alive(x) && (now - (x.wantHands || 0) < 250 || pend(x));
+      const wantsSteer = (x) => HUMAN() && alive(x) && x.hm && now - (x.hm.steerAt || 0) < 300;
+      const wants = (x) => wantsKeys(x) || wantsSteer(x);
       const cur = focus.id && helpers.get(focus.id);
       if (cur) {
         // колющий держит клавиши не дольше 1,5 с подряд, если кто-то ждёт пробел; остальные — до 6 с
         const othersWait = [...helpers.values()].some((x) => x !== cur && wants(x));
         const giverWaits = [...helpers.values()].some((x) => x !== cur && wants(x) && x.sf && x.sf.phase === 'give' && modeOf(x) === 'selffeed');
         // никто не стоит без дела: если кто-то ждёт клавиши — держим не дольше ~0,7 с, потом очередь дальше
-        const limit = cur.sf && cur.sf.phase === 'grow' && modeOf(cur) === 'selffeed' ? (giverWaits ? 2500 : 15000) : othersWait ? (cur.fstate === 'hunt' ? 600 : 700) : 6000;
-        if (wants(cur) && now - focus.since < limit) return; // держит, пока не закончит
+        const shooting = HUMAN() && cur.fstate === 'hunt' && (cur.phase === 'shoot' || cur.phase === 'settle'); // колет — до выстрела не уходим из вкладки
+        const limit = cur.sf && cur.sf.phase === 'grow' && modeOf(cur) === 'selffeed' ? (giverWaits ? 2500 : 15000) : shooting ? 2600 : othersWait ? (cur.fstate === 'hunt' ? 600 : 700) : 6000;
+        const steerOnly = HUMAN() && !wantsKeys(cur) && cur.hm;
+        const steerDone = steerOnly && now - focus.since > 250 && (cur.hm.settled || now - focus.since > 900);
+        if (wants(cur) && !(steerDone && othersWait) && now - focus.since < limit) return; // держит, пока не закончит
         if (wants(cur)) cur.wantSince = now; // уступил — в конец очереди
-        focus.id = null; focus.freeAt = now + rnd(speedP().sw[0], speedP().sw[1]);
+        cur.lastFocusEnd = now;
+        focus.id = null; focus.freeAt = now + (HUMAN() ? rnd(120, 300) : rnd(speedP().sw[0], speedP().sw[1])); // Ctrl+Tab / клик по вкладке
       }
       if (now < focus.freeAt) return; // переключение вкладки
       const cands = [...helpers.values()].filter(wants);
       if (!cands.length) return;
       const prio = (x) => (x.sf && x.sf.phase === 'give' && modeOf(x) === 'selffeed' ? 0 : 1); // селфид: влить готовое важнее, чем расти
-      cands.sort((a, b) => prio(a) - prio(b) || (a.wantSince || now) - (b.wantSince || now)); // кто раньше начал ждать
+      const kp = (x) => (wantsKeys(x) ? 0 : 1); // кому нужны клавиши — раньше тех, кому только подрулить
+      cands.forEach((x) => { if (!x.wantSince || now - x.wantSince > 5000) x.wantSince = x.wantSince && now - x.wantSince <= 5000 ? x.wantSince : now; });
+      if (HUMAN()) {
+        // честная очередь «вкладок»: кто дольше не был в своей вкладке и чей курсор сильнее «не туда» — тот раньше
+        const urg = (x) => Math.min(1, (x.hm && x.hm.err) || 0);
+        const atVirus = (x) => x.fstate === 'hunt' && (x.phase === 'shoot' || x.phase === 'settle'); // стоит у вируса — расколоть важнее всего
+        const sc = (x) => (now - (x.lastFocusEnd || 0)) + (wantsKeys(x) ? 350 : 0) + urg(x) * 900 + (prio(x) === 0 ? 2000 : 0) + (atVirus(x) ? 3000 : 0);
+        cands.sort((a, b) => sc(b) - sc(a));
+      } else cands.sort((a, b) => prio(a) - prio(b) || kp(a) - kp(b) || (a.wantSince || now) - (b.wantSince || now)); // кто раньше начал ждать
       focus = { id: cands[0].id, since: now, freeAt: 0 };
     }
     const handsHolderIndex = () => { const x = focus.id && helpers.get(focus.id); return x ? x.index : null; };
@@ -2869,12 +3023,15 @@ html.pdc-zen #pdc > :not(#pdc-lock), html.pdc-zen #pdc-hud, html.pdc-zen #pdc-sr
       const fanBurst = fan && now < (h.fanShootUntil || 0); // веер: частые W, пока куски не слиплись
       if (now - h.lastEject >= (fanBurst ? 45 : cfg.ejectIntervalMs * rnd(0.85, 1.25))) {
         // промах: 4 выстрела подряд, а вирус не потяжелел — подойти ближе и перецелиться
-        if (h.shotsSinceGain >= (rage ? 9 : 4) && virus.mass <= (h.lastVirusMass || 0)) {
-          h.missed = (h.missed || 0) + 1; h.shotsSinceGain = 0; h.phase = 'go';
+        // «живые руки»: W уходит как зажатая клавиша (не каждый наш вызов) — промах считаем по времени: 1,6 с W, а вирус не рос
+        if (!h.vGainAt || h.shotsSinceGain === 0) h.vGainAt = h.vGainAt && h.shotsSinceGain ? h.vGainAt : now;
+        const missNow = HUMAN() ? now - h.vGainAt > 1600 && virus.mass <= (h.lastVirusMass || 0) : h.shotsSinceGain >= (rage ? 9 : 4) && virus.mass <= (h.lastVirusMass || 0);
+        if (missNow) {
+          h.missed = (h.missed || 0) + 1; h.shotsSinceGain = 0; h.vGainAt = 0; h.phase = 'go';
           h.mode = `мимо — поправляет прицел${hop}`;
           return true;
         }
-        if (virus.mass > (h.lastVirusMass || 0)) { h.shotsSinceGain = 0; if (h.lastVirusMass) h.huntDeadline = Math.max(h.huntDeadline || 0, now + 5000); }
+        if (virus.mass > (h.lastVirusMass || 0)) { h.shotsSinceGain = 0; h.vGainAt = now; if (h.lastVirusMass) h.huntDeadline = Math.max(h.huntDeadline || 0, now + 5000); }
         h.lastVirusMass = virus.mass;
         h.lastEject = now; h.ejects++; h.shotsSinceGain = (h.shotsSinceGain || 0) + 1;
         h.session.net.sendEject();
@@ -4007,6 +4164,7 @@ html.pdc-locked #pdc > :not(#pdc-lock), html.pdc-locked #pdc-hud, html.pdc-locke
           <label class="tg"><input type="checkbox" data-g="cl_clean"> Чистый экран (только лидерборд и чат)</label>
           <label class="tg"><input type="checkbox" data-g="cl_hud"> Счётчик рекорда вверху (кого кормим, масса, части в лимите, таймер)</label>
           <label class="tg"><input type="checkbox" data-g="cl_srvbar"> Строка сервера вверху (онлайн, аптайм, масса карты, еда, вирусы, твоя масса)</label>
+          <label class="tg"><input type="checkbox" data-g="humanInput"> 🧍 Живые руки: компаньоны жмут и водят мышью как человек с вкладками (медленнее, но не отличить от игрока)</label>
           <label class="tg"><input type="checkbox" data-g="cl_clanAllow"> Главный может переносить меня на свой сервер</label>
           <label class="tg"><input type="checkbox" data-g="cl_allowCtl"> Клан может управлять моими компаньонами (по одному, до смерти компаньона)</label>
           <div class="lbl">Только для админа — ключ админа (вставить один раз):</div>
@@ -4024,7 +4182,7 @@ html.pdc-locked #pdc > :not(#pdc-lock), html.pdc-locked #pdc-hud, html.pdc-locke
           <div class="muted" style="margin-top:6px">Вход в личный кабинет в клиенте отключён всегда — все играют по нику (с паролем ника или без).</div>
           <div class="row2" style="margin-top:12px"><button class="sm" data-x>Закрыть</button><button class="big" data-rl style="padding:6px 0">Применить (перезагрузка)</button></div></div>`;
         wrap.appendChild(m);
-        m.querySelectorAll('[data-g]').forEach((el) => { el.checked = /^cl_(hud|srvbar)$/.test(el.dataset.g) ? cfg[el.dataset.g] !== false : !!cfg[el.dataset.g]; el.onchange = () => { cfg[el.dataset.g] = el.checked; saveCfg(); applyHtmlFlags(); if (el.dataset.g === 'cl_skins') setGameSetting('skins', el.checked); if (el.dataset.g === 'cl_cursorView') applyCursorView(); }; });
+        m.querySelectorAll('[data-g]').forEach((el) => { el.checked = /^(cl_hud|cl_srvbar|humanInput)$/.test(el.dataset.g) ? cfg[el.dataset.g] !== false : !!cfg[el.dataset.g]; el.onchange = () => { cfg[el.dataset.g] = el.checked; saveCfg(); applyHtmlFlags(); if (el.dataset.g === 'cl_skins') setGameSetting('skins', el.checked); if (el.dataset.g === 'cl_cursorView') applyCursorView(); }; });
         const lk = m.querySelector('[data-lkey]'), lks = m.querySelector('[data-lkeyst]');
         lks.textContent = isAdmin() ? `🛡 Ты админ №${clan.adm.n}` : '';
         m.querySelector('[data-lkeyok]').onclick = async () => {
@@ -5651,6 +5809,7 @@ html.pdc-locked #pdc > :not(#pdc-lock), html.pdc-locked #pdc-hud, html.pdc-locke
       // общий влив (EXP): on — на ms миллисекунд (по умолчанию 90 с), off — сразу назад бродить
       pourAll(on, ms, by) { pour.until = on ? performance.now() + (Number(ms) || 90000) : 0; pour.by = String(by || ''); helpers.forEach((h) => { h.fstate = 'start'; h.plan = null; h.fr = null; }); return pourOn(); },
       pourState: () => ({ on: pourOn(), left: Math.max(0, Math.round((pour.until - performance.now()) / 1000)), by: pour.by }),
+      dbg: () => { const n = performance.now(); return { focus: { ...focus, freeIn: Math.round(focus.freeAt - n) }, hs: [...helpers.values()].map((h) => ({ i: h.index, st: h.status, wh: Math.round(n - (h.wantHands || 0)), steer: h.hm ? Math.round(n - (h.hm.steerAt || 0)) : null, keys: h.hm && h.hm.keys, ready: h.hm ? Math.round(h.hm.readyAt - n) : null, ejAge: h.hm ? Math.round(n - (h.hm.ejWantAt || 0)) : null, nextEj: h.hm ? Math.round((h.hm.nextEjAt || 0) - n) : null, ejHeld: h.hm && h.hm.ejHeld, mode: h.mode })) }; },
     };
     console.log('[pdmb] Мультибокс+ ' + VERSION + ' загружен');
   }
